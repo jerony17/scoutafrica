@@ -108,6 +108,12 @@ export async function proxy(request: NextRequest) {
 
   const accountType = user.user_metadata?.account_type;
 
+  // An admin account may still carry account_type "player" (old test
+  // profile); admins belong on /admin, never on the player dashboard.
+  if (matches(path, PLAYER_ROUTES) && user.app_metadata?.is_admin === true) {
+    return NextResponse.redirect(new URL("/admin", request.url));
+  }
+
   if (matches(path, PLAYER_ROUTES) && accountType !== "player") {
     return NextResponse.redirect(new URL("/", request.url));
   }

@@ -8,6 +8,7 @@ import { PLAYER_PUBLIC_COLUMNS } from "../lib/playerColumns";
 import { isArrayOf, isPlayer } from "../lib/types";
 import type { Player } from "../lib/types";
 import UpgradeBanner from "../components/UpgradeBanner";
+import AccountNav from "../components/AccountNav";
 import AIAnalysisPlaceholder from "../components/AIAnalysisPlaceholder";
 import PlayerRecommendationsPlaceholder from "../components/PlayerRecommendationsPlaceholder";
 
@@ -100,6 +101,7 @@ useEffect(() => {
   return (
     <main className="min-h-screen bg-gray-50 p-8">
       <div className="max-w-7xl mx-auto animate-fade-in">
+        <AccountNav className="mb-6" />
 
         {/* Welcome Banner */}
 <div className="bg-gradient-to-r from-green-600 to-green-800 text-white rounded-3xl p-8 mb-10 shadow-xl ring-1 ring-black/5">

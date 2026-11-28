@@ -2,7 +2,8 @@
 
 import { useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
-import { supabase } from "../lib/supabase"; 
+import { supabase } from "../lib/supabase";
+import { getAccountHome } from "../lib/accountHome";
 import Link from "next/link";
 
 export default function SignIn() {
@@ -29,21 +30,12 @@ export default function SignIn() {
       return;
     }
 
-    const accountType =
-      data.user?.user_metadata?.account_type;
+    // Admins go to /admin before account_type is looked at (see accountHome.ts).
+    const home = getAccountHome(data.user);
 
-    if (accountType === "player") {
-      router.push("/player-dashboard");
-    } else if (accountType === "scout") {
-      router.push("/scout-dashboard");
-    } else if (accountType === "club") {
-      router.push("/club-dashboard");
-    } else if (accountType === "agent") {
-      router.push("/agent-dashboard"); 
-    } else if (accountType === "academy") {
-  router.push("/academy-dashboard");
-    } else {   
-    
+    if (home) {
+      router.push(home);
+    } else {
       alert("Unknown account type.");
     }
   }

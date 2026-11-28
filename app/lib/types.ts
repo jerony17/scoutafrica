@@ -278,6 +278,27 @@ export function isAccountVerification(value: unknown): value is AccountVerificat
   );
 }
 
+export interface PlayerVerificationRequest {
+  id: number;
+  player_id: number;
+  user_id: string;
+  status: "pending" | "approved" | "rejected";
+  rejection_reason: string | null;
+  created_at: string;
+  reviewed_at: string | null;
+  reviewed_by: string | null;
+}
+
+export function isPlayerVerificationRequest(value: unknown): value is PlayerVerificationRequest {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "id" in value &&
+    "player_id" in value &&
+    "status" in value
+  );
+}
+
 export interface PlayerReport {
   id: number;
   player_id: number | null;

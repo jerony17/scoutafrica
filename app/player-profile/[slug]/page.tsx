@@ -29,6 +29,7 @@ import PhotoUpload from "../components/PhotoUpload";
 import ScoutNotes from "../components/ScoutNotes";
 import SimilarPlayers from "../components/SimilarPlayers";
 import PlayerIDCard from "../components/PlayerIDCard";
+import AccountNav from "../../components/AccountNav";
 
 export default function PlayerProfile({
   params,
@@ -323,6 +324,8 @@ export default function PlayerProfile({
   return (
     <main className="min-h-screen bg-gray-100 py-10">
       <div className="max-w-7xl mx-auto px-4 sm:px-6">
+        <AccountNav className="mb-6" />
+
         <PlayerHeader player={player} />
 
         <ActionButtons

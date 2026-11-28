@@ -5,10 +5,20 @@ import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { supabase } from "../../lib/supabase";
 import { PLAYER_PUBLIC_COLUMNS } from "../../lib/playerColumns";
-import { isAccountVerification, isArrayOf, isPlayer, isVerificationDocument } from "../../lib/types";
-import type { AccountVerification, Player, VerificationDocument } from "../../lib/types";
+import {
+  isAccountVerification,
+  isArrayOf,
+  isPlayer,
+  isPlayerVerificationRequest,
+  isVerificationDocument,
+} from "../../lib/types";
+import type { AccountVerification, Player, PlayerVerificationRequest, VerificationDocument } from "../../lib/types";
 
 type Tab = "player" | "club" | "scout" | "agent" | "academy";
+
+type PlayerRequestRow = PlayerVerificationRequest & {
+  player: Pick<Player, "id" | "full_name" | "slug" | "scoutafrica_id" | "verified"> | null;
+};
 
 const DOCUMENT_LABELS: Record<VerificationDocument["document_type"], string> = {
   business_registration: "Business Registration",
@@ -43,6 +53,8 @@ export default function VerificationsClient({
   const [documentsByApplication, setDocumentsByApplication] = useState<Record<number, VerificationDocument[]>>({});
   const [rejectingId, setRejectingId] = useState<number | null>(null);
   const [rejectionReason, setRejectionReason] = useState("");
+  const [playerRequests, setPlayerRequests] = useState<PlayerRequestRow[]>([]);
+  const [rejectingRequestId, setRejectingRequestId] = useState<number | null>(null);
 
   useEffect(() => {
     async function checkAccess() {
@@ -70,15 +82,27 @@ export default function VerificationsClient({
     if (checkingAccess) return;
 
     async function loadData() {
-      const [pending, verified, orgs] = await Promise.all([
+      const [pending, verified, orgs, requests] = await Promise.all([
         supabase.from("player").select(PLAYER_PUBLIC_COLUMNS).or("verified.is.null,verified.eq.false"),
         supabase.from("player").select(PLAYER_PUBLIC_COLUMNS).eq("verified", true),
         supabase.from("account_verifications").select("*").order("created_at", { ascending: false }),
+        supabase
+          .from("player_verification_requests")
+          .select("*, player:player_id(id, full_name, slug, scoutafrica_id, verified)")
+          .order("created_at", { ascending: false })
+          .limit(100),
       ]);
+
+      if (requests.error) {
+        console.error("Failed to load player verification requests:", requests.error);
+      }
 
       setPendingPlayers(isArrayOf(pending.data, isPlayer) ? pending.data : []);
       setVerifiedPlayers(isArrayOf(verified.data, isPlayer) ? verified.data : []);
       setOrgVerifications(isArrayOf(orgs.data, isAccountVerification) ? orgs.data : []);
+      setPlayerRequests(
+        isArrayOf(requests.data, isPlayerVerificationRequest) ? (requests.data as PlayerRequestRow[]) : []
+      );
     }
 
     loadData();
@@ -126,6 +150,27 @@ export default function VerificationsClient({
       return;
     }
 
+    setReloadIndex((i) => i + 1);
+  }
+
+  // Only status (and a reason) is sent. The database stamps the reviewer
+  // and, on approval, sets player.verified as this admin (migration 056).
+  async function reviewPlayerRequest(id: number, status: "approved" | "rejected", reason?: string) {
+    setUpdating(true);
+    const { error } = await supabase
+      .from("player_verification_requests")
+      .update({ status, rejection_reason: status === "rejected" ? reason?.trim() || null : null })
+      .eq("id", id);
+    setUpdating(false);
+
+    if (error) {
+      console.error(error);
+      alert(error.message);
+      return;
+    }
+
+    setRejectingRequestId(null);
+    setRejectionReason("");
     setReloadIndex((i) => i + 1);
   }
 
@@ -194,6 +239,80 @@ export default function VerificationsClient({
 
         {tab === "player" && (
           <div className="space-y-8">
+            <section>
+              <h2 className="text-xl font-bold mb-3">Verification Requests</h2>
+              {playerRequests.length === 0 ? (
+                <p className="text-gray-500">No verification requests from players yet.</p>
+              ) : (
+                <div className="space-y-3">
+                  {playerRequests.map((request) => (
+                    <div
+                      key={request.id}
+                      className="bg-white rounded-xl shadow-sm p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-semibold truncate">{request.player?.full_name || "Unnamed Player"}</p>
+                        <p className="text-sm text-gray-500">
+                          {request.player?.scoutafrica_id || "No ID"} · Requested{" "}
+                          {new Date(request.created_at).toLocaleDateString()}
+                        </p>
+                        {request.status === "rejected" && request.rejection_reason && (
+                          <p className="text-xs text-gray-500 mt-1">Reason: {request.rejection_reason}</p>
+                        )}
+                        {request.status === "pending" && request.player?.verified && (
+                          <p className="text-xs text-gray-500 mt-1">Player is already verified.</p>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 flex-wrap shrink-0">
+                        <span
+                          className={`text-xs font-semibold px-3 py-1 rounded-full ${
+                            request.status === "approved"
+                              ? "bg-green-100 text-green-800"
+                              : request.status === "rejected"
+                                ? "bg-gray-200 text-gray-700"
+                                : "bg-amber-100 text-amber-800"
+                          }`}
+                        >
+                          {request.status === "approved"
+                            ? "🟢 Approved"
+                            : request.status === "rejected"
+                              ? "⚫ Rejected"
+                              : "🟡 Pending"}
+                        </span>
+                        {request.player?.slug && (
+                          <Link
+                            href={`/player-profile/${request.player.slug}`}
+                            target="_blank"
+                            className="text-xs text-green-700 font-medium underline"
+                          >
+                            View profile
+                          </Link>
+                        )}
+                        {request.status === "pending" && (
+                          <>
+                            <button
+                              onClick={() => reviewPlayerRequest(request.id, "approved")}
+                              disabled={updating}
+                              className="bg-green-600 hover:bg-green-700 text-white text-sm px-4 py-2 rounded-lg disabled:opacity-50"
+                            >
+                              Approve
+                            </button>
+                            <button
+                              onClick={() => setRejectingRequestId(request.id)}
+                              disabled={updating}
+                              className="bg-gray-200 hover:bg-gray-300 text-gray-700 text-sm px-4 py-2 rounded-lg disabled:opacity-50"
+                            >
+                              Reject
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
             <section>
               <h2 className="text-xl font-bold mb-3">Pending Player Verifications</h2>
               {pendingPlayers.length === 0 ? (
@@ -403,26 +522,34 @@ export default function VerificationsClient({
           </div>
         )}
 
-        {rejectingId !== null && (() => {
+        {(rejectingId !== null || rejectingRequestId !== null) && (() => {
+          const isPlayerRequest = rejectingRequestId !== null;
           const target = orgVerifications.find((a) => a.id === rejectingId);
-          const isRevoke = target?.status === "verified";
+          const isRevoke = !isPlayerRequest && target?.status === "verified";
           return (
           <div className="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50">
             <div className="bg-white rounded-2xl p-6 max-w-md w-full shadow-2xl">
-              <h3 className="text-xl font-bold mb-4">{isRevoke ? "Revoke Verification" : "Reject Application"}</h3>
+              <h3 className="text-xl font-bold mb-4">
+                {isPlayerRequest ? "Reject Verification Request" : isRevoke ? "Revoke Verification" : "Reject Application"}
+              </h3>
               <label className="block text-sm font-medium text-gray-700 mb-1">
-                Reason <span className="text-gray-400 font-normal">(optional, shown to the organization)</span>
+                Reason{" "}
+                <span className="text-gray-400 font-normal">
+                  (optional, shown to the {isPlayerRequest ? "player" : "organization"})
+                </span>
               </label>
               <textarea
                 value={rejectionReason}
                 onChange={(e) => setRejectionReason(e.target.value)}
                 rows={3}
+                maxLength={500}
                 className="w-full border rounded-lg p-3 mb-4"
               />
               <div className="flex gap-3">
                 <button
                   onClick={() => {
                     setRejectingId(null);
+                    setRejectingRequestId(null);
                     setRejectionReason("");
                   }}
                   className="flex-1 border border-gray-200 text-gray-600 py-2.5 rounded-xl font-semibold"
@@ -430,7 +557,11 @@ export default function VerificationsClient({
                   Cancel
                 </button>
                 <button
-                  onClick={() => setAccountStatus(rejectingId, "rejected", rejectionReason)}
+                  onClick={() =>
+                    rejectingRequestId !== null
+                      ? reviewPlayerRequest(rejectingRequestId, "rejected", rejectionReason)
+                      : rejectingId !== null && setAccountStatus(rejectingId, "rejected", rejectionReason)
+                  }
                   disabled={updating}
                   className="flex-1 bg-red-600 hover:bg-red-700 text-white py-2.5 rounded-xl font-semibold disabled:opacity-50"
                 >

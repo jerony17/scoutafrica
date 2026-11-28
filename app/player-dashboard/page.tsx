@@ -5,10 +5,11 @@ import { useRouter } from "next/navigation";
 import Link from "next/link";
 import Image from "next/image";
 import UpgradeBanner from "../components/UpgradeBanner";
+import AccountNav from "../components/AccountNav";
 import { supabase } from "../lib/supabase";
 import { PLAYER_PUBLIC_COLUMNS } from "../lib/playerColumns";
-import { isArrayOf, isCareerHistoryEntry, isPlayer } from "../lib/types";
-import type { Player } from "../lib/types"; 
+import { isArrayOf, isCareerHistoryEntry, isPlayer, isPlayerVerificationRequest } from "../lib/types";
+import type { Player, PlayerVerificationRequest } from "../lib/types";
 import { FaEdit } from "react-icons/fa";
 
 export default function PlayerDashboard() {
@@ -23,8 +24,33 @@ const [goals, setGoals] = useState(0);
 const [assists, setAssists] = useState(0);
 const [profileComplete, setProfileComplete] = useState(20);
 const [missingFields, setMissingFields] = useState<string[]>([]);
+  // Latest verification request (null = never requested). requestsAvailable
+  // is false if the requests table can't be read (e.g. migration 056 not
+  // applied yet) - the button is then hidden rather than failing on click.
+  const [verificationRequest, setVerificationRequest] = useState<PlayerVerificationRequest | null>(null);
+  const [requestsAvailable, setRequestsAvailable] = useState(false);
+  const [requestingVerification, setRequestingVerification] = useState(false);
 
   useEffect(() => {
+    async function loadVerificationRequest(playerId: number) {
+      const { data, error } = await supabase
+        .from("player_verification_requests")
+        .select("*")
+        .eq("player_id", playerId)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (error) {
+        console.error("player-dashboard: failed to load verification request:", error);
+        setRequestsAvailable(false);
+        return;
+      }
+
+      setVerificationRequest(isPlayerVerificationRequest(data) ? data : null);
+      setRequestsAvailable(true);
+    }
+
     async function loadPlayerStats(playerId: number) {
       const { data, error } = await supabase
         .from("career_history")
@@ -66,6 +92,11 @@ const [missingFields, setMissingFields] = useState<string[]>([]);
         return;
       }
 
+      if (user.app_metadata?.is_admin === true) {
+        router.replace("/admin");
+        return;
+      }
+
       if (user.user_metadata?.account_type !== "player") {
         router.replace("/");
         return;
@@ -89,6 +120,7 @@ const [missingFields, setMissingFields] = useState<string[]>([]);
       if (data && isPlayer(data)) {
       setPlayer(data);
       loadPlayerStats(data.id);
+      loadVerificationRequest(data.id);
 
       const fields: { key: keyof Player; label: string }[] = [
         { key: "full_name", label: "Full name" },
@@ -115,6 +147,33 @@ const [missingFields, setMissingFields] = useState<string[]>([]);
 
     loadPlayer();
   }, [router, reloadIndex]);
+
+  async function requestVerification() {
+    if (!player?.user_id) return;
+    setRequestingVerification(true);
+
+    // status, reviewer fields and the "not already verified / one pending
+    // request" rules are enforced by the database (migration 056).
+    const { data, error } = await supabase
+      .from("player_verification_requests")
+      .insert({ player_id: player.id, user_id: player.user_id })
+      .select("*")
+      .single();
+
+    setRequestingVerification(false);
+
+    if (error) {
+      console.error("player-dashboard: verification request failed:", error);
+      alert(
+        error.code === "23505"
+          ? "You already have a verification request pending review."
+          : "Could not send your verification request. Please try again."
+      );
+      return;
+    }
+
+    if (isPlayerVerificationRequest(data)) setVerificationRequest(data);
+  }
 
   if (loading) {
     return (
@@ -164,6 +223,8 @@ const [missingFields, setMissingFields] = useState<string[]>([]);
     <main className="min-h-screen bg-gray-100 p-8">
       <div className="max-w-6xl mx-auto">
 
+        <AccountNav className="mb-6" />
+
         <h1 className="text-4xl font-bold text-green-700 mb-8">
           Player Dashboard
         </h1>
@@ -200,11 +261,36 @@ const [missingFields, setMissingFields] = useState<string[]>([]);
   <p className="text-green-600 font-semibold">
     ✓ Verified Player
   </p>
+) : verificationRequest?.status === "pending" ? (
+  <p className="text-amber-700 font-semibold">
+    🟡 Verification Pending
+  </p>
+) : verificationRequest?.status === "rejected" ? (
+  <div>
+    <p className="text-gray-700 font-semibold">⚫ Verification Rejected</p>
+    {verificationRequest.rejection_reason && (
+      <p className="text-sm text-gray-500">Reason: {verificationRequest.rejection_reason}</p>
+    )}
+  </div>
 ) : (
   <p className="text-gray-500">
-    Verification Pending
+    Not Verified
   </p>
 )}
+
+              {!player.verified && requestsAvailable && verificationRequest?.status !== "pending" && (
+                <button
+                  onClick={requestVerification}
+                  disabled={requestingVerification}
+                  className="mt-2 bg-green-600 hover:bg-green-700 text-white text-sm px-4 py-2 rounded-lg font-semibold disabled:opacity-50"
+                >
+                  {requestingVerification
+                    ? "Sending..."
+                    : verificationRequest?.status === "rejected"
+                      ? "Request Verification Again"
+                      : "Request Verification"}
+                </button>
+              )}
 
               <p>Position: {player.position}</p>
 

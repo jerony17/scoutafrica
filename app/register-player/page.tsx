@@ -31,6 +31,12 @@ export default function RegisterPlayer() {
         return;
       }
 
+      // The admin account stays separate from player profiles.
+      if (user.app_metadata?.is_admin === true) {
+        router.replace("/admin");
+        return;
+      }
+
       const { data: existingPlayer, error: existingPlayerError } = await supabase
         .from("player")
         .select("id")

@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Image from "next/image";
 import { supabase } from "../lib/supabase";
+import AccountNav from "../components/AccountNav";
 import PremiumBadge from "../components/PremiumBadge";
 import { isPremium } from "../lib/isPremium";
 import { isArrayOf, isMessage, isMessageAttachment } from "../lib/types";
@@ -440,6 +441,7 @@ export default function Messages() {
   return (
     <main className="min-h-screen bg-gray-50">
       <div className="max-w-7xl mx-auto px-4 sm:px-8 py-6 sm:py-10">
+        <AccountNav className="mb-6" />
         <div className="mb-6 sm:mb-8">
           <p className="text-green-700 text-xs font-semibold tracking-[0.18em] uppercase mb-1">
             ScoutAfrica

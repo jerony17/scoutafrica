@@ -7,6 +7,7 @@ import { isClubProfile } from "../../lib/types";
 import type { ClubProfile, ClubPublicStats } from "../../lib/types";
 import { CountryFlag } from "../../lib/CountryFlag";
 import PremiumBadge from "../../components/PremiumBadge";
+import AccountNav from "../../components/AccountNav";
 
 const EMPTY_STATS: ClubPublicStats = {
   players_viewed: 0,
@@ -93,6 +94,9 @@ export default function ClubProfilePage({
 
   return (
     <main className="min-h-screen bg-gray-100 pb-12 animate-fade-in">
+      <div className="max-w-4xl mx-auto px-4 sm:px-6 py-4">
+        <AccountNav />
+      </div>
       <div className="relative w-full h-[340px] rounded-2xl overflow-hidden bg-gray-800 shadow-lg ring-1 ring-black/5">
         {club.cover_photo_url ? (
           <Image src={club.cover_photo_url} alt="Club cover" fill className="object-cover" priority />

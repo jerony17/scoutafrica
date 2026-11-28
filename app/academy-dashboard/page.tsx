@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Image from "next/image";
 import { supabase } from "../lib/supabase";
+import AccountNav from "../components/AccountNav";
 import { isAcademyProfile } from "../lib/types";
 import type { AcademyProfile } from "../lib/types";
 import { CountryFlag } from "../lib/CountryFlag";
@@ -225,6 +226,7 @@ export default function AcademyDashboard() {
   return (
     <main className="min-h-screen bg-gray-50 p-4 sm:p-8">
       <div className="max-w-6xl mx-auto animate-fade-in">
+        <AccountNav className="mb-6" />
 
         <div className="relative rounded-3xl overflow-hidden mb-8 shadow-xl ring-1 ring-black/5">
 

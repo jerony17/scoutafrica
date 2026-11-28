@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { supabase } from "../lib/supabase";
+import AccountNav from "../components/AccountNav";
 
 export default function AgentDashboard() {
   const router = useRouter();
@@ -44,6 +45,7 @@ export default function AgentDashboard() {
   return (
     <main className="min-h-screen bg-gray-50 p-4 sm:p-8 flex items-center justify-center">
       <div className="max-w-2xl mx-auto bg-white rounded-2xl shadow-md p-8 sm:p-12 text-center">
+        <AccountNav className="mb-6" />
         <div className="text-6xl mb-4">🤝</div>
 
         <h1 className="text-3xl sm:text-4xl font-bold text-green-700 mb-4">

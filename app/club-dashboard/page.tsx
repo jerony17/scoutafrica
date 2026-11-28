@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Image from "next/image";
 import { supabase } from "../lib/supabase";
+import AccountNav from "../components/AccountNav";
 import { isClubProfile } from "../lib/types";
 import type { ClubProfile } from "../lib/types";
 import { CountryFlag } from "../lib/CountryFlag";
@@ -169,6 +170,8 @@ export default function ClubDashboard() {
   return (
     <main className="min-h-screen bg-gray-50 p-4 sm:p-8">
       <div className="max-w-6xl mx-auto animate-fade-in">
+        <AccountNav className="mb-6" />
+
         {/* Club info header */}
         <div className="relative rounded-3xl overflow-hidden mb-8 shadow-xl ring-1 ring-black/5">
           <div className="relative h-[340px] bg-gradient-to-r from-green-600 to-green-800">
