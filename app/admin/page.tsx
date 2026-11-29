@@ -55,12 +55,12 @@ const SIDEBAR_ITEMS: SidebarItem[] = [
   { label: "Scouts", icon: FiEye, href: "/admin/scouts" },
   { label: "Agents", icon: FiUserCheck, href: "/admin/agents" },
   { label: "Membership", icon: FiStar, href: "/admin/subscriptions" },
-  { label: "Revenue", icon: FiDollarSign, href: "/admin/revenue" },
-  { label: "Analytics", icon: FiBarChart2, href: "/admin/analytics" },
+  { label: "Revenue", icon: FiDollarSign, href: "/admin/revenue", comingSoon: true },
+  { label: "Analytics", icon: FiBarChart2, href: "/admin/analytics", comingSoon: true },
   { label: "Featured Players", icon: FiAward, href: "/admin/featured-players" },
-  { label: "Platform Announcements", icon: FiFlag, href: "/admin/announcements" },
+  { label: "Platform Announcements", icon: FiFlag, href: "/admin/announcements", comingSoon: true },
   { label: "Advertising", icon: FiImage, href: "/admin/advertising" },
-  { label: "Settings", icon: FiSettings, href: "/admin/settings" },
+  { label: "Settings", icon: FiSettings, href: "/admin/settings", comingSoon: true },
 ];
 
 const QUICK_ACTIONS: { label: string; href: string; comingSoon?: boolean }[] = [
@@ -70,7 +70,7 @@ const QUICK_ACTIONS: { label: string; href: string; comingSoon?: boolean }[] = [
   { label: "Manage Clubs", href: "/admin/clubs" },
   { label: "Membership", href: "/admin/subscriptions" },
   { label: "Manage Featured Players", href: "/admin/featured-players" },
-  { label: "Create Announcement", href: "/admin/announcements" },
+  { label: "Create Announcement", href: "/admin/announcements", comingSoon: true },
 ];
 
 type Kpis = {

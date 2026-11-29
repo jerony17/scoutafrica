@@ -14,6 +14,7 @@ import {
 } from "../../../lib/pricing";
 import { checkRateLimit } from "../../../lib/rateLimit";
 import { supabaseAdmin } from "../../../lib/supabaseAdmin";
+import { checkAccountSuspended } from "../../../lib/accountSuspension";
 
 const VALID_CYCLES: BillingCycle[] = ["monthly", "annual"];
 const VALID_CURRENCIES: SupportedCurrency[] = ["JPY", "NGN", "USD", "GBP", "EUR"];
@@ -70,6 +71,17 @@ if (!user) {
     { status: 401 }
   );
 }
+
+    // Suspended accounts cannot start a new paid subscription. Checked before
+    // any service-role or Stripe call (the service role bypasses the database
+    // rules that block suspended accounts). Cancellation is not checked.
+    const suspension = await checkAccountSuspended(user.id);
+    if ("error" in suspension) {
+      return NextResponse.json({ error: "Could not start checkout. Please try again." }, { status: 503 });
+    }
+    if (suspension.suspended) {
+      return NextResponse.json({ error: "This account is suspended. Please contact support." }, { status: 403 });
+    }
 
     // Rate limit AFTER auth (needs the real authenticated user id as the
     // identifier) and BEFORE calling the Stripe API - a rejected request

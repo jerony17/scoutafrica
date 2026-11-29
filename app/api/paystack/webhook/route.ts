@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import crypto from "crypto";
 import { supabaseAdmin } from "../../../lib/supabaseAdmin";
 import type { BillingCycle, SupportedCurrency } from "../../../lib/pricing";
+import { CLEARED_STRIPE_FIELDS, stripeLinkOnPaystackPayment } from "../../../lib/providerSwitch";
 
 const PAYSTACK_SECRET_KEY = process.env.PAYSTACK_SECRET_KEY!;
 
@@ -113,11 +114,33 @@ async function handleChargeSuccess(event: PaystackEvent) {
     expiresAt.setFullYear(expiresAt.getFullYear() + 1);
   }
 
+  // Provider switch: drop the previous Stripe ids from this user's row when
+  // that Stripe subscription can no longer bill (see app/lib/providerSwitch.ts).
+  // If the row cannot be read, the ids are left as they were (old behaviour)
+  // and the payment is still recorded.
+  const { data: prior, error: priorError } = await supabaseAdmin
+    .from("subscriptions")
+    .select("payment_provider, status, expires_at, stripe_customer_id, stripe_subscription_id, price_id")
+    .eq("user_id", userId)
+    .maybeSingle();
+  const stripeLink = priorError ? null : stripeLinkOnPaystackPayment(prior);
+  if (priorError) {
+    console.error("Paystack charge.success: could not read the previous subscription; Stripe ids left unchanged:", priorError);
+  } else if (stripeLink?.action === "clear") {
+    console.log("Paystack charge.success: cleared previous Stripe ids from the subscription row", {
+      userId,
+      ...stripeLink.cleared,
+    });
+  } else if (stripeLink?.action === "keep_for_review") {
+    console.error(`Paystack charge.success: REVIEW NEEDED for user ${userId}: ${stripeLink.reason}; Stripe ids kept on the row`);
+  }
+
   const { data: subscriptionRow, error } = await supabaseAdmin
     .from("subscriptions")
     .upsert(
       {
         user_id: userId,
+        ...(stripeLink?.action === "clear" ? CLEARED_STRIPE_FIELDS : {}),
         plan: billingCycle === "monthly" ? "premium_monthly" : "premium_annual",
         billing_cycle: billingCycle,
         amount,

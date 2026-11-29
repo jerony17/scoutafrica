@@ -4,6 +4,7 @@ import { cookies } from "next/headers";
 import { randomUUID } from "crypto";
 import { supabaseAdmin } from "../../../lib/supabaseAdmin";
 import { checkRateLimit } from "../../../lib/rateLimit";
+import { checkAccountSuspended } from "../../../lib/accountSuspension";
 import { getEffectiveSubscriptionStatus, type BillingCycle, type SubscriptionStatus } from "../../../lib/pricing";
 import {
   PAYPAL_CURRENCY,
@@ -76,6 +77,17 @@ export async function POST(request: NextRequest) {
 
     if (!user) {
       return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
+    }
+
+    // Suspended accounts cannot start a new paid subscription. Checked before
+    // any service-role or PayPal call (the service role bypasses the database
+    // rules that block suspended accounts). Cancellation is not checked.
+    const suspension = await checkAccountSuspended(user.id);
+    if ("error" in suspension) {
+      return NextResponse.json({ error: "Could not start checkout. Please try again." }, { status: 503 });
+    }
+    if (suspension.suspended) {
+      return NextResponse.json({ error: "This account is suspended. Please contact support." }, { status: 403 });
     }
 
     // Same placement as the Stripe route: after auth, before any call to
