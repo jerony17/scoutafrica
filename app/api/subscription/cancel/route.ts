@@ -4,14 +4,12 @@ import { cookies } from "next/headers";
 import { supabaseAdmin } from "../../../lib/supabaseAdmin";
 import { PayPalApiError, PayPalUnavailableError, cancelSubscription, getPayPalConfig } from "../../../lib/paypal";
 
-const PAYSTACK_SECRET_KEY = process.env.PAYSTACK_SECRET_KEY!;
-
 // The caller (the /subscription dashboard) does not need to know or care
-// whether the underlying provider is Stripe or Paystack - this route
+// whether the underlying provider is Stripe or PayPal - this route
 // looks up the user's own subscription, dispatches to the right
-// provider's cancel API, and always ends up at the same DB update. "The
-// subscription system must not care whether payment came from Stripe or
-// Paystack" applies to cancellation too, not just activation.
+// provider's cancel API, and always ends up at the same DB update.
+// Paystack is no longer offered; its historical rows carry no Paystack
+// subscription code and fall through to the "no linked provider" reply.
 export async function POST(request: NextRequest) {
   try {
     const cookieStore = await cookies();
@@ -55,7 +53,7 @@ export async function POST(request: NextRequest) {
     }
 
     if (subscription.payment_provider === "stripe" && subscription.stripe_subscription_id) {
-      // Loaded only for Stripe subscriptions, so PayPal/Paystack cancellation
+      // Loaded only for Stripe subscriptions, so PayPal cancellation
       // doesn't require STRIPE_SECRET_KEY.
       const { stripe } = await import("../../../lib/stripe");
       try {
@@ -78,9 +76,8 @@ export async function POST(request: NextRequest) {
         // webhook will ever arrive for an object that doesn't exist, so
         // the normal "renewing, wait for the webhook" path above would
         // leave this subscription stuck forever. Treat it as already
-        // gone and cancel locally now, using the same immediate-cancel
-        // fields the Paystack branch below already uses - not a new
-        // status value. Any other Stripe error still propagates to the
+        // gone and cancel locally now (status 'cancelled' plus
+        // cancelled_at) - not a new status value. Any other Stripe error still propagates to the
         // route's existing catch block unchanged.
         if (
           stripeError &&
@@ -100,36 +97,6 @@ export async function POST(request: NextRequest) {
           throw stripeError;
         }
       }
-    } else if (subscription.payment_provider === "paystack" && subscription.paystack_subscription_code) {
-      const detailResponse = await fetch(
-        `https://api.paystack.co/subscription/${subscription.paystack_subscription_code}`,
-        { headers: { Authorization: `Bearer ${PAYSTACK_SECRET_KEY}` } }
-      );
-      const detailData = await detailResponse.json();
-      const emailToken = detailData?.data?.email_token;
-
-      if (emailToken) {
-        await fetch("https://api.paystack.co/subscription/disable", {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${PAYSTACK_SECRET_KEY}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            code: subscription.paystack_subscription_code,
-            token: emailToken,
-          }),
-        });
-      }
-
-      await supabaseAdmin
-        .from("subscriptions")
-        .update({
-          status: "cancelled",
-          cancelled_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", subscription.id);
     } else if (subscription.payment_provider === "paypal" && subscription.paypal_subscription_id) {
       let paypalConfig;
       try {

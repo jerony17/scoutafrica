@@ -149,7 +149,7 @@ test("no provider secret or provider SDK reaches the browser", () => {
 });
 
 test("existing customer cancellation route and webhooks are not routed through the admin module", () => {
-  for (const file of ["app/api/subscription/cancel/route.ts", "app/api/stripe/webhook/route.ts", "app/api/paypal/webhook/route.ts", "app/api/paystack/webhook/route.ts"]) {
+  for (const file of ["app/api/subscription/cancel/route.ts", "app/api/stripe/webhook/route.ts", "app/api/paypal/webhook/route.ts"]) {
     assert.doesNotMatch(read(file), /adminSubscriptionCancel|subscriptionCancelPlan/, file);
   }
 });

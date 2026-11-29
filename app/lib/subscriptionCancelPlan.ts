@@ -39,7 +39,7 @@ export function cancellationEligibility(row: SubscriptionRowForCancel | null): C
       ok: false,
       reason: row.stripe_subscription_id
         ? "Recorded as Paystack but linked to a Stripe subscription id - review it in the Stripe dashboard before acting."
-        : "Paystack subscriptions cannot be cancelled from the admin panel (Paystack checkout is disabled); use the Paystack dashboard.",
+        : "Paystack is no longer offered on ScoutAfrica; any remaining Paystack billing is managed in the Paystack dashboard.",
     };
   }
   return { ok: false, reason: "The subscription has no provider reference to cancel." };

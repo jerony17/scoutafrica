@@ -1,5 +1,7 @@
 # ScoutAfrica Premium Permissions System — Final Implementation Report
 
+> **Update (2026-11-29): Paystack has been removed as a payment provider.** Its checkout route, webhook and cancellation call no longer exist; ScoutAfrica takes payments through Stripe (PayPal stays behind its flag). The Paystack sections below are kept as a historical record. Historical Paystack subscription and payment rows, the `paystack_*` columns and their migrations are preserved unchanged.
+
 ## Read this first
 
 This report covers the *entire* Premium permissions build across this whole task (helpers, guards, badges, dashboard integration, feature gating, and the Phase 9 verification pass) — not just this final round. Every claim below is backed by something specific: a direct database test, a `tsc` sweep, or a `grep` check — not an assumption.

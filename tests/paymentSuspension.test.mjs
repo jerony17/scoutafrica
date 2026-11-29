@@ -46,11 +46,9 @@ for (const [name, { file, provider }] of Object.entries(routes)) {
   });
 }
 
-test("cancellation, Paystack, webhooks and billing logic do not check suspension", () => {
+test("cancellation, webhooks and billing logic do not check suspension", () => {
   for (const file of [
     "app/api/subscription/cancel/route.ts",
-    "app/api/paystack/initialize/route.ts",
-    "app/api/paystack/webhook/route.ts",
     "app/api/stripe/webhook/route.ts",
     "app/api/paypal/webhook/route.ts",
     "app/lib/stripeBilling.ts",

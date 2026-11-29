@@ -150,7 +150,7 @@ const nextConfig: NextConfig = {
   // same-origin (/_next/static/media/*.woff2), never a request to
   // fonts.googleapis.com/fonts.gstatic.com.
   //
-  // No frame-src/child-src entry for Stripe or Paystack: both checkout
+  // No frame-src/child-src entry for Stripe or PayPal: both checkout
   // flows (app/membership/page.tsx, app/upgrade/page.tsx) do a full-page
   // redirect via window.location to a provider-hosted checkout page -
   // confirmed neither ever loads a client-side script or iframe inside

@@ -141,3 +141,20 @@ test("sidebar: management pages are live and exist; unbuilt modules stay Coming 
     assert.equal(items.find((i) => i.label === label)?.soon, true, `${label} should stay Coming Soon`);
   }
 });
+
+// D3: the plain 056 rollback must refuse while migration 057 is applied.
+test("D3: plain 056 rollback refuses while 057 is applied, before dropping anything", () => {
+  const sql = read("supabase/rollbacks/056_rollback.sql");
+  const guard = sql.indexOf("DO $guard$");
+  assert.ok(guard > sql.indexOf("BEGIN;") && guard < sql.indexOf("DROP TABLE"), "guard runs inside the transaction, before the drops");
+  for (const obj of ["to_regclass('public.account_suspensions')", "to_regclass('public.admin_actions')", "to_regprocedure('public.is_account_suspended(uuid)')",
+    "to_regprocedure('public.admin_delete_account(uuid,uuid,text,text,text)')", "to_regprocedure('public.admin_account_deletion_impact(uuid)')"]) {
+    assert.ok(sql.includes(obj), obj);
+  }
+  assert.match(sql, /RAISE EXCEPTION '056 rollback refused: migration 057 is still applied - roll back 057 first';/);
+  // the signatures in the guard must match what 057 creates
+  const m = read("supabase/migrations/057_admin_account_management.sql");
+  assert.match(m, /CREATE FUNCTION public\.admin_delete_account\(p_actor_id uuid, p_target_id uuid, p_confirm_email text, p_reason text, p_expected_fingerprint text\)/);
+  assert.match(m, /CREATE FUNCTION public\.admin_account_deletion_impact\(p_target_id uuid\)/);
+  assert.match(m, /CREATE FUNCTION public\.is_account_suspended\(p_user_id uuid\)/);
+});

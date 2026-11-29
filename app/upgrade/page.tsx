@@ -21,10 +21,10 @@ const CURRENCY_OPTIONS: { value: SupportedCurrency; label: string }[] = [
 // Every payment method below routes through ONE provider endpoint -
 // card/Apple Pay/Google Pay all go through Stripe Checkout (which
 // surfaces wallets automatically when the browser/device supports them),
-// Paystack and PayPal have their own. This is the genuine unified
+// PayPal has its own. This is the genuine unified
 // experience the spec asks for: the user picks a method they recognize,
 // the routing behind it is an implementation detail they never see.
-type PaymentProvider = "stripe" | "paystack" | "paypal";
+type PaymentProvider = "stripe" | "paypal";
 
 // PayPal is behind a build-time flag and off unless
 // NEXT_PUBLIC_PAYPAL_ENABLED is exactly "true". The server decides Sandbox
@@ -38,29 +38,17 @@ const PAYPAL_ENABLED = process.env.NEXT_PUBLIC_PAYPAL_ENABLED === "true";
 // labelled in USD.
 const PAYPAL_CURRENCY: SupportedCurrency = "USD";
 
-// Paystack is hidden from the picker while it is not working. Only the
-// option is hidden - its routes, webhook and data are untouched, and
-// setting this back to true restores it exactly as before.
-const PAYSTACK_VISIBLE = false;
-
 const PAYMENT_METHODS: { id: string; label: string; provider: PaymentProvider }[] = [
   { id: "card", label: "💳 Visa / Mastercard / American Express", provider: "stripe" },
   { id: "apple_pay", label: "🍎 Apple Pay", provider: "stripe" },
   { id: "google_pay", label: "🤖 Google Pay", provider: "stripe" },
-  ...(PAYSTACK_VISIBLE ? [{ id: "paystack", label: "🟢 Paystack", provider: "paystack" as const }] : []),
   ...(PAYPAL_ENABLED ? [{ id: "paypal", label: "🅿️ PayPal", provider: "paypal" as const }] : []),
 ];
 
 const CHECKOUT_ENDPOINTS: Record<PaymentProvider, string> = {
   stripe: "/api/stripe/create-checkout-session",
-  paystack: "/api/paystack/initialize",
   paypal: "/api/paypal/create-subscription",
 };
-
-// Keep in sync with PAYSTACK_SUPPORTED in app/api/paystack/initialize/route.ts -
-// the backend route rejects any other currency with a 400, so the UI must
-// never offer Paystack as a choice outside this set.
-const PAYSTACK_SUPPORTED_CURRENCIES: SupportedCurrency[] = ["NGN", "USD"];
 
 function formatPrice(amount: number, currency: SupportedCurrency) {
   try {
@@ -129,9 +117,6 @@ export default function UpgradePage() {
   }
 
   const price = PRICE_POINTS[currency];
-  const availablePaymentMethods = PAYMENT_METHODS.filter(
-    (method) => method.provider !== "paystack" || PAYSTACK_SUPPORTED_CURRENCIES.includes(currency)
-  );
   const paypalPrice = PRICE_POINTS[PAYPAL_CURRENCY];
 
   return (
@@ -207,7 +192,7 @@ export default function UpgradePage() {
           </p>
 
           <div className="space-y-2">
-            {availablePaymentMethods.map((method) => (
+            {PAYMENT_METHODS.map((method) => (
               <button
                 key={method.id}
                 onClick={() => handlePaymentMethodSelect(method.id, method.provider)}

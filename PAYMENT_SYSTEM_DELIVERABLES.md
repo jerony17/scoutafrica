@@ -1,5 +1,7 @@
 # ScoutAfrica Payment & Subscription System — Final Deliverables
 
+> **Update (2026-11-29): Paystack has been removed as a payment provider.** Its checkout route, webhook and cancellation call no longer exist; ScoutAfrica takes payments through Stripe (PayPal stays behind its flag). The Paystack sections below are kept as a historical record. Historical Paystack subscription and payment rows, the `paystack_*` columns and their migrations are preserved unchanged.
+
 ## Read this first: what's verified vs. what isn't
 
 Everything in this document was built and, where possible, tested directly:

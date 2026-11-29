@@ -6,8 +6,8 @@ import { supabaseAdmin } from "./supabaseAdmin";
 // supabase/migrations/047_rate_limits.sql) - that function is the actual
 // enforcement mechanism (atomic, shared across serverless instances);
 // this file only builds the key and shapes the result. Deliberately
-// narrow: three call sites (support tickets, Paystack init, Stripe
-// checkout init), not a general-purpose framework.
+// narrow: a few call sites (support tickets, Stripe and PayPal
+// checkout init, admin actions), not a general-purpose framework.
 
 type RateLimitResult = {
   allowed: boolean;
@@ -22,8 +22,8 @@ function hashIdentifier(identifier: string): string {
   return createHash("sha256").update(identifier).digest("hex");
 }
 
-// bucket namesspaces the three call sites from each other (e.g. a
-// Stripe-checkout limit and a Paystack-init limit for the same user
+// bucket namesspaces the call sites from each other (e.g. a
+// Stripe-checkout limit and a PayPal-checkout limit for the same user
 // must never share a counter). identifier is the raw, pre-hash value -
 // an IP string or a Supabase auth user id.
 export async function checkRateLimit(

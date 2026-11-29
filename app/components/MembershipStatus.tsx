@@ -140,8 +140,8 @@ export default function MembershipStatus() {
   const remaining = daysRemaining(subscription?.expires_at ?? null);
   // "Renew" always starts a Stripe checkout. For an active PayPal member
   // that would open a second, overlapping subscription (PayPal renews on
-  // its own), so the button is hidden for them - Stripe and Paystack
-  // members see exactly what they saw before.
+  // its own), so the button is hidden for them - all other members see
+  // exactly what they saw before.
   const showRenewButton = !(isActive && subscription?.payment_provider === "paypal");
 
   return (

@@ -19,7 +19,7 @@ import { conflictingSubscription } from "../../../lib/paypalBilling";
 const VALID_CYCLES: BillingCycle[] = ["monthly", "annual"];
 
 // Starts a PayPal subscription and returns PayPal's approval URL for the
-// browser to redirect to - same contract as the Stripe/Paystack routes
+// browser to redirect to - same contract as the Stripe route
 // ({ url }), so /upgrade handles it identically.
 //
 // This route grants NOTHING and writes nothing to the database. The
