@@ -27,6 +27,90 @@ export interface PayPalTransaction {
   amount_with_breakdown?: { gross_amount?: { currency_code?: string; value?: string } };
 }
 
+// === Plan registry ===
+// Every PayPal plan ScoutAfrica recognises, keyed by PayPal plan id. A
+// payment is checked against the amount of the plan its subscription is
+// actually on, so legacy subscribers keep renewing at their original price
+// while new subscriptions use the new plan. A plan id that is not in the
+// registry is not ScoutAfrica's and never grants anything.
+export type PayPalPlanGeneration = "legacy" | "new";
+
+export interface PayPalPlan {
+  planId: string;
+  cycle: PayPalBillingCycle;
+  amount: number;
+  currency: string;
+  generation: PayPalPlanGeneration;
+}
+
+export interface PayPalPlanRegistry {
+  plans: ReadonlyMap<string, PayPalPlan>;
+  // Entries left out: no plan id configured, or the same id as an earlier
+  // entry. An id configured twice can't tell us which amount to expect, so
+  // only the earlier entry (the legacy plans come first) is kept - existing
+  // subscribers keep renewing, and the misconfigured plan grants nothing.
+  rejected: { planId: string; generation: PayPalPlanGeneration; cycle: PayPalBillingCycle; reason: "not_configured" | "duplicate_plan_id" }[];
+}
+
+export function buildPlanRegistry(entries: (Omit<PayPalPlan, "planId"> & { planId: string | null | undefined })[]): PayPalPlanRegistry {
+  const plans = new Map<string, PayPalPlan>();
+  const rejected: PayPalPlanRegistry["rejected"] = [];
+  for (const { planId, ...plan } of entries) {
+    if (!planId) {
+      rejected.push({ planId: "", generation: plan.generation, cycle: plan.cycle, reason: "not_configured" });
+    } else if (plans.has(planId)) {
+      rejected.push({ planId, generation: plan.generation, cycle: plan.cycle, reason: "duplicate_plan_id" });
+    } else {
+      plans.set(planId, Object.freeze({ planId, ...plan }));
+    }
+  }
+  return { plans, rejected };
+}
+
+export function lookupPlan(registry: PayPalPlanRegistry, planId: string | null | undefined): PayPalPlan | null {
+  return planId ? (registry.plans.get(planId) ?? null) : null;
+}
+
+// === New-sale plan check ===
+// The PayPal plan (GET /v1/billing/plans/{id}) that new subscriptions are
+// created on must really be the USD 54/year, tax-included plan - not just a
+// configured id. Anything else means PayPal checkout is unavailable.
+export interface PayPalPlanDetails {
+  id?: string;
+  status?: string;
+  billing_cycles?: {
+    tenure_type?: string;
+    frequency?: { interval_unit?: string; interval_count?: number };
+    pricing_scheme?: { fixed_price?: { value?: string; currency_code?: string } };
+  }[];
+  taxes?: { percentage?: string; inclusive?: boolean } | null;
+}
+
+export type PlanCheck = { ok: true } | { ok: false; reason: string };
+
+export function checkNewSalePlanDetails(
+  plan: PayPalPlanDetails | null | undefined,
+  expected: { planId: string; amount: number; currency: string }
+): PlanCheck {
+  if (!plan || plan.id !== expected.planId) return { ok: false, reason: "plan not returned by PayPal" };
+  if (plan.status !== "ACTIVE") return { ok: false, reason: `plan status is ${plan.status ?? "missing"}, not ACTIVE` };
+  const cycles = plan.billing_cycles ?? [];
+  if (cycles.some((c) => c.tenure_type === "TRIAL")) return { ok: false, reason: "plan has a trial cycle" };
+  const regular = cycles.filter((c) => c.tenure_type === "REGULAR");
+  if (regular.length !== 1) return { ok: false, reason: `plan has ${regular.length} regular billing cycles, expected 1` };
+  const { frequency, pricing_scheme: pricing } = regular[0];
+  if (frequency?.interval_unit !== "YEAR" || frequency.interval_count !== 1) {
+    return { ok: false, reason: `plan bills every ${frequency?.interval_count ?? "?"} ${frequency?.interval_unit ?? "?"}, expected 1 YEAR` };
+  }
+  const price = pricing?.fixed_price;
+  if (price?.currency_code !== expected.currency) return { ok: false, reason: `plan currency is ${price?.currency_code ?? "missing"}, expected ${expected.currency}` };
+  if (!amountsMatch(price.value, expected.amount)) return { ok: false, reason: `plan price is ${price.value ?? "missing"}, expected ${expected.amount}` };
+  // Tax on top of the price would charge more than the advertised total.
+  const taxRate = Number(plan.taxes?.percentage ?? 0);
+  if (plan.taxes && taxRate > 0 && plan.taxes.inclusive !== true) return { ok: false, reason: "plan adds tax on top of the price" };
+  return { ok: true };
+}
+
 // A renewal is charged on the billing date, but the webhook confirming it
 // can arrive later (and PayPal retries failed charges for some days). This
 // keeps a paying subscriber from flickering out of Premium in that gap.

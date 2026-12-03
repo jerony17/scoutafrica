@@ -1,5 +1,15 @@
 import "server-only";
-import type { PayPalBillingCycle, PayPalTransaction } from "./paypalBilling";
+import { LEGACY_PAYPAL_PRICES, NEW_SALE_PRICE } from "./pricing";
+import {
+  buildPlanRegistry,
+  checkNewSalePlanDetails,
+  lookupPlan,
+  type PayPalPlan,
+  type PayPalPlanDetails,
+  type PlanCheck,
+  type PayPalPlanRegistry,
+  type PayPalTransaction,
+} from "./paypalBilling";
 import { fetchTextWithTimeout } from "./httpTimeout";
 
 // Server-only PayPal REST client (Subscriptions API v1 + webhook signature
@@ -59,7 +69,9 @@ interface PayPalConfig {
   clientId: string;
   clientSecret: string;
   webhookId: string;
-  planIds: Record<PayPalBillingCycle, string>;
+  // Every recognised plan, legacy and new - what webhooks validate against.
+  // New checkouts use only the new plan (newSalePlan below).
+  plans: PayPalPlanRegistry;
 }
 
 // New-subscription kill switch only (off by default). Never checked by the
@@ -105,6 +117,9 @@ export function getPayPalConfig(): PayPalConfig {
   const webhookId = process.env.PAYPAL_WEBHOOK_ID;
   const monthly = process.env.PAYPAL_PLAN_ID_MONTHLY;
   const annual = process.env.PAYPAL_PLAN_ID_ANNUAL;
+  // Optional: the new USD 54/year plan. Until it is set, only the legacy
+  // plans are recognised.
+  const annual54 = process.env.PAYPAL_PLAN_ID_ANNUAL_54;
 
   if (!clientId || !clientSecret || !webhookId || !monthly || !annual) {
     // Names only - never values.
@@ -114,20 +129,90 @@ export function getPayPalConfig(): PayPalConfig {
     );
   }
 
+  // Legacy plans first, so a misconfigured new id that repeats a legacy id
+  // can never change what a legacy renewal is expected to pay.
+  const plans = buildPlanRegistry([
+    { planId: monthly, cycle: "monthly", amount: LEGACY_PAYPAL_PRICES.monthly, currency: PAYPAL_CURRENCY, generation: "legacy" },
+    { planId: annual, cycle: "annual", amount: LEGACY_PAYPAL_PRICES.annual, currency: PAYPAL_CURRENCY, generation: "legacy" },
+    { planId: annual54, cycle: NEW_SALE_PRICE.cycle, amount: NEW_SALE_PRICE.amount, currency: NEW_SALE_PRICE.currency, generation: "new" },
+  ]);
+  for (const entry of plans.rejected) {
+    if (entry.reason === "duplicate_plan_id") {
+      // Names only - never values.
+      console.error(
+        `PayPal plan registry: the ${entry.generation} ${entry.cycle} plan id repeats an earlier one ` +
+          "(PAYPAL_PLAN_ID_MONTHLY, PAYPAL_PLAN_ID_ANNUAL and PAYPAL_PLAN_ID_ANNUAL_54 must all differ) - it is ignored."
+      );
+    }
+  }
+
   return {
     env,
     apiBase: API_BASES[env],
     clientId,
     clientSecret,
     webhookId,
-    planIds: { monthly, annual },
+    plans,
   };
 }
 
-export function cycleForPlanId(config: PayPalConfig, planId: string | undefined): PayPalBillingCycle | null {
-  if (planId === config.planIds.monthly) return "monthly";
-  if (planId === config.planIds.annual) return "annual";
+// The plan a NEW PayPal subscription is created on: the USD 54/year plan
+// (PAYPAL_PLAN_ID_ANNUAL_54), or null while it isn't configured. Never a
+// legacy plan - those exist only so existing subscribers keep renewing.
+export function newSalePlan(config: PayPalConfig): PayPalPlan | null {
+  for (const plan of config.plans.plans.values()) {
+    if (plan.generation === "new") return plan;
+  }
   return null;
+}
+
+export async function getPlan(config: PayPalConfig, planId: string): Promise<PayPalPlanDetails> {
+  const { data } = await paypalRequest<PayPalPlanDetails>(config, `/v1/billing/plans/${encodeURIComponent(planId)}`, { method: "GET" });
+  if (!data?.id) throw new PayPalApiError("PayPal plan lookup returned no id", 502, null);
+  return data;
+}
+
+// Whether new PayPal subscriptions can be sold right now: the configured
+// USD 54 plan exists at PayPal, is ACTIVE, and bills exactly USD 54 once a
+// year with no trial and no tax added (lib/paypalBilling.ts). The answer is
+// cached briefly per API host + plan id - a valid plan for at most
+// PLAN_OK_TTL_MS, so a plan deactivated or repriced at PayPal stops being
+// offered within minutes; a failed check for PLAN_FAILED_TTL_MS, so a fixed
+// plan (or a PayPal outage that ended) is picked up quickly. The reason is
+// for server logs only - never sent to customers.
+const PLAN_OK_TTL_MS = 5 * 60 * 1000;
+const PLAN_FAILED_TTL_MS = 30 * 1000;
+const planChecks = new Map<string, { check: PlanCheck; expiresAt: number }>();
+
+export async function checkNewSalePlan(config: PayPalConfig): Promise<PlanCheck> {
+  const plan = newSalePlan(config);
+  if (!plan) return { ok: false, reason: "PAYPAL_PLAN_ID_ANNUAL_54 is not configured" };
+
+  const key = `${config.apiBase}|${plan.planId}`;
+  const cached = planChecks.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.check;
+
+  let check: PlanCheck;
+  try {
+    check = checkNewSalePlanDetails(await getPlan(config, plan.planId), plan);
+  } catch (error) {
+    check = {
+      ok: false,
+      reason:
+        error instanceof PayPalApiError && error.status === 404
+          ? "plan does not exist at PayPal"
+          : `plan check failed: ${error instanceof PayPalApiError ? `HTTP ${error.status} ${error.issue ?? ""}`.trim() : "request error"}`,
+    };
+  }
+  planChecks.set(key, { check, expiresAt: Date.now() + (check.ok ? PLAN_OK_TTL_MS : PLAN_FAILED_TTL_MS) });
+  if (!check.ok) console.warn(`PayPal new-sale plan unavailable: ${check.reason}`);
+  return check;
+}
+
+// The registered plan for this plan id, or null when it is not one of
+// ScoutAfrica's plans.
+export function planForId(config: PayPalConfig, planId: string | undefined): PayPalPlan | null {
+  return lookupPlan(config.plans, planId);
 }
 
 // OAuth 2.0 client-credentials token, cached per server instance until

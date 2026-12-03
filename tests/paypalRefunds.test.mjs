@@ -5,8 +5,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  REVOKED_OUTCOMES,
+  classifyDispute,
+  processDisputeEvent,
   processRefundEvent,
   revocationUpdate,
+  revocationWrite,
   nextPaymentStatus,
   saleIdCandidates,
   statusesBelow,
@@ -48,6 +52,7 @@ function world(overrides = {}) {
     listFails: false,
     statusGetFails: false,
     failWrite: null, // "setPaymentStatus" | "revokeAccess" -> one timed-out write
+    laterPayment: false, // another payment on the row was paid after this one
     ...overrides,
   };
   const calls = { cancel: 0, setPaymentStatus: [], onlyFrom: [], revoke: [], records: [], list: 0 };
@@ -100,19 +105,38 @@ function world(overrides = {}) {
       // Same semantics as the real conditional UPDATE ... WHERE payment_status IN (onlyFrom).
       if (onlyFrom.includes(state.payment.paymentStatus)) state.payment.paymentStatus = status;
     },
-    async revokeAccess(rowId, update) {
-      calls.revoke.push(update);
+    async revokeAccess(rowId, write) {
+      calls.revoke.push(write.fields);
       await tick();
       if (state.failWrite === "revokeAccess") {
         state.failWrite = null;
         throw timeout();
       }
-      Object.assign(state.row, update);
+      // Same semantics as the real conditional UPDATE on the marker it was read with.
+      const current = state.row.access_revoked_at ? (state.row.access_revoked_provider_ref ?? null) : null;
+      if (write.onlyIfMarkerRef !== undefined && write.onlyIfMarkerRef !== current) return;
+      Object.assign(state.row, write.fields);
     },
     async recordOutcome(record) {
       calls.records.push(record);
       await tick();
       rows.set(record.eventId, record); // upsert on paypal_event_id
+    },
+    async findRecordedEvent(eventId) {
+      await tick();
+      const r = rows.get(eventId);
+      return r ? { outcome: r.outcome, paypalCancellation: r.paypalCancellation } : null;
+    },
+    async hasLaterPayment() {
+      await tick();
+      return state.laterPayment;
+    },
+    async latestDisputeEvent(disputeId, exceptEventId) {
+      await tick();
+      const prior = [...rows.values()]
+        .filter((r) => r.disputeId === disputeId && r.eventId !== exceptEventId)
+        .sort((a, b) => (b.eventTime ?? "").localeCompare(a.eventTime ?? ""))[0];
+      return prior ? { eventTime: prior.eventTime ?? null, outcome: prior.outcome } : null;
     },
     now: () => NOW,
   };
@@ -121,6 +145,20 @@ function world(overrides = {}) {
 
 const refunded = (id = "WH-REFUND-1") => ({ id, event_type: "PAYMENT.SALE.REFUNDED", resource: { id: "REFUND-ID-1", sale_id: SALE } });
 const reversed = (id = "WH-REVERSE-1") => ({ id, event_type: "PAYMENT.SALE.REVERSED", resource: { id: SALE } });
+// PayPal dispute event (CUSTOMER.DISPUTE.*), dispute PP-D-1 on our sale, at minute m.
+const T = (m) => new Date(Date.UTC(2026, 10, 10, 10, m)).toISOString();
+const dispute = (id, status, outcomeCode, time, over = {}) => ({
+  id,
+  event_type: status === "RESOLVED" ? "CUSTOMER.DISPUTE.RESOLVED" : "CUSTOMER.DISPUTE.UPDATED",
+  resource: {
+    dispute_id: "PP-D-1",
+    status,
+    ...(outcomeCode ? { dispute_outcome: { outcome_code: outcomeCode } } : {}),
+    update_time: time,
+    disputed_transactions: [{ seller_transaction_id: SALE }],
+    ...over,
+  },
+});
 
 test("full refund: revokes Premium now and cancels the PayPal subscription (confirmed)", async () => {
   const { state, calls, deps } = world();
@@ -163,37 +201,62 @@ test("refund event while PayPal still reports COMPLETED: flagged for review, ret
   assert.equal(state.row.status, "premium");
 });
 
-test("reversal (chargeback): revokes Premium, cancels subscription, records reversed", async () => {
+test("reversal (chargeback) alone: recorded for review, Premium kept, nothing cancelled or rewritten", async () => {
   const { state, calls, deps } = world({ transactionStatus: "COMPLETED" });
   const result = await processRefundEvent(deps, reversed());
 
-  assert.equal(result.record.outcome, "access_revoked");
-  assert.equal(result.record.paypalCancellation, "confirmed");
-  assert.deepEqual(calls.setPaymentStatus, ["reversed"]);
-  assert.equal(state.row.status, "cancelled");
-  assert.equal(calls.cancel, 1);
+  assert.equal(result.record.outcome, "reversal_recorded");
+  assert.equal(result.record.paypalCancellation, "not_required");
+  assert.match(result.record.reviewReason, /access NOT changed/);
+  assert.equal(result.record.paypalSubscriptionId, SUB);
+  assert.equal(result.retry, false);
+  assert.deepEqual(calls.setPaymentStatus, []);
+  assert.equal(calls.revoke.length, 0);
+  assert.equal(calls.cancel, 0);
+  assert.equal(calls.list, 0, "not even PayPal's transaction list is needed");
+  assert.equal(state.row.status, "premium");
 });
 
-test("duplicate full-refund event: no second revocation and no second cancel request", async () => {
+test("duplicate full-refund event: acknowledged without processing it again", async () => {
   const { calls, deps } = world();
   await processRefundEvent(deps, refunded());
   const second = await processRefundEvent(deps, refunded());
 
-  assert.equal(second.record.outcome, "access_revoked");
-  assert.equal(second.record.paypalCancellation, "confirmed");
+  assert.equal(second.kind, "ignored");
+  assert.match(second.reason, /already processed \(access_revoked\)/);
   assert.equal(calls.revoke.length, 1);
   assert.equal(calls.cancel, 1);
-  assert.deepEqual(calls.setPaymentStatus, ["refunded"]); // not rewritten
-  assert.equal(calls.records.length, 2); // same event id -> upserted in place
-  assert.equal(calls.records[0].eventId, calls.records[1].eventId);
+  assert.deepEqual(calls.setPaymentStatus, ["refunded"]);
+  assert.equal(calls.records.length, 1);
 });
 
-test("reversal after a refund: status upgrades to reversed, still only one cancel", async () => {
-  const { calls, deps } = world();
+test("reversal after a full refund: recorded, access stays revoked, no second cancel", async () => {
+  const { state, calls, deps } = world();
   await processRefundEvent(deps, refunded());
-  await processRefundEvent(deps, reversed());
-  assert.deepEqual(calls.setPaymentStatus, ["refunded", "reversed"]);
+  const result = await processRefundEvent(deps, reversed());
+  assert.equal(result.record.outcome, "reversal_recorded");
+  assert.deepEqual(calls.setPaymentStatus, ["refunded"]);
+  assert.equal(state.row.status, "cancelled");
   assert.equal(calls.cancel, 1);
+});
+
+test("full refund of an OLDER payment while a later one is paid: Premium kept, nothing cancelled", async () => {
+  const { state, calls, deps } = world({ laterPayment: true });
+  const result = await processRefundEvent(deps, refunded());
+  assert.equal(result.record.outcome, "older_payment_refund_access_retained");
+  assert.equal(result.record.reviewReason, null);
+  assert.deepEqual(calls.setPaymentStatus, ["refunded"], "the refunded payment is still recorded as refunded");
+  assert.equal(calls.revoke.length, 0);
+  assert.equal(calls.cancel, 0);
+  assert.equal(state.row.status, "premium");
+});
+
+test("full refund of the latest payment sets the permanent revocation marker", async () => {
+  const { state, deps } = world();
+  await processRefundEvent(deps, refunded());
+  assert.equal(state.row.access_revoked_reason, "paypal_full_refund");
+  assert.equal(state.row.access_revoked_provider_ref, SUB);
+  assert.equal(state.row.access_revoked_at, NOW.toISOString());
 });
 
 test("sale not recorded by ScoutAfrica: review only, nothing revoked or cancelled", async () => {
@@ -351,9 +414,9 @@ test("statusesBelow: the conditional update only replaces lower-ranked statuses"
   assert.deepEqual(statusesBelow("reversed"), ["success", "partially_refunded", "refunded"]);
 });
 
-test("stale REFUNDED delivery after REVERSED: 'reversed' is never overwritten", async () => {
+test("stale REFUNDED delivery after a lost dispute: 'reversed' is never overwritten", async () => {
   const { state, calls, deps } = world({ transactionStatus: "REFUNDED" });
-  await processRefundEvent(deps, reversed());
+  await processDisputeEvent(deps, dispute("WH-D-LOST", "RESOLVED", "RESOLVED_BUYER_FAVOUR", T(3)));
   assert.equal(state.payment.paymentStatus, "reversed");
 
   // A REFUNDED delivery that read the payment before the reversal was written.
@@ -365,14 +428,15 @@ test("stale REFUNDED delivery after REVERSED: 'reversed' is never overwritten", 
   assert.equal(state.payment.paymentStatus, "reversed"); // ...and matched nothing
 });
 
-test("REFUNDED and REVERSED delivered concurrently: ends 'reversed' in either order", async () => {
+test("REFUNDED and REVERSED delivered concurrently: revoked by the refund in either order; reversal only recorded", async () => {
   for (const order of [[refunded, reversed], [reversed, refunded]]) {
-    const { state, calls, deps } = world();
+    const { state, calls, deps, rows } = world();
     await Promise.all(order.map((make) => processRefundEvent(deps, make())));
-    assert.equal(state.payment.paymentStatus, "reversed");
+    assert.equal(state.payment.paymentStatus, "refunded");
     assert.equal(state.row.status, "cancelled");
     assert.equal(state.paypalStatus, "CANCELLED");
-    assert.ok(calls.cancel <= 2);
+    assert.equal(calls.cancel, 1);
+    assert.deepEqual([...rows.values()].map((r) => r.outcome).sort(), ["access_revoked", "reversal_recorded"]);
   }
 });
 
@@ -584,4 +648,163 @@ test("renewalReviewReason: keeps earlier notes, adds new sales, reopens resolved
   const reopened = renewalReviewReason("RESOLVED: refunded S1 on 2026-12-01", "S2", null);
   assert.match(reopened, /^Renewal payment S2 .* \| previously RESOLVED: refunded S1/);
   assert.ok(!reopened.startsWith("RESOLVED:"));
+});
+
+// === Disputes (CUSTOMER.DISPUTE.*) ===========================================
+
+test("classifyDispute: open, won, lost, and everything else unclear", () => {
+  for (const s of ["OPEN", "WAITING_FOR_BUYER_RESPONSE", "WAITING_FOR_SELLER_RESPONSE", "UNDER_REVIEW"]) {
+    assert.equal(classifyDispute(s, undefined), "open", s);
+  }
+  for (const code of ["RESOLVED_SELLER_FAVOUR", "CANCELED_BY_BUYER", "DENIED"]) assert.equal(classifyDispute("RESOLVED", code), "won", code);
+  assert.equal(classifyDispute("RESOLVED", "RESOLVED_BUYER_FAVOUR"), "lost");
+  for (const [s, code] of [["RESOLVED", "RESOLVED_WITH_PAYOUT"], ["RESOLVED", "ACCEPTED"], ["RESOLVED", "NONE"], ["RESOLVED", undefined], ["OTHER", undefined], ["SOMETHING_NEW", undefined], [undefined, undefined]]) {
+    assert.equal(classifyDispute(s, code), "unclear", `${s}/${code}`);
+  }
+});
+
+test("dispute opened: Premium kept and the dispute recorded (id, status, time)", async () => {
+  const { state, calls, deps, rows } = world();
+  const result = await processDisputeEvent(deps, { ...dispute("WH-D-1", "OPEN", null, T(1)), event_type: "CUSTOMER.DISPUTE.CREATED" });
+  assert.equal(result.record.outcome, "dispute_open_access_retained");
+  assert.deepEqual(
+    [result.record.disputeId, result.record.disputeStatus, result.record.eventTime, result.record.saleId, result.record.paypalSubscriptionId],
+    ["PP-D-1", "OPEN", T(1), SALE, SUB]
+  );
+  assert.equal(result.record.reviewReason, null);
+  assert.equal(rows.size, 1);
+  assert.deepEqual([calls.revoke.length, calls.cancel, calls.setPaymentStatus.length], [0, 0, 0]);
+  assert.equal(state.row.status, "premium");
+});
+
+test("dispute won (seller favour, cancelled by buyer, denied): Premium kept", async () => {
+  for (const code of ["RESOLVED_SELLER_FAVOUR", "CANCELED_BY_BUYER", "DENIED"]) {
+    const { state, calls, deps } = world();
+    const result = await processDisputeEvent(deps, dispute("WH-D-WON", "RESOLVED", code, T(5)));
+    assert.equal(result.record.outcome, "dispute_won_access_retained", code);
+    assert.deepEqual([calls.revoke.length, calls.cancel], [0, 0], code);
+    assert.equal(state.row.status, "premium", code);
+  }
+});
+
+test("dispute lost: Premium revoked with the permanent marker, payment reversed, PayPal subscription cancelled", async () => {
+  const { state, calls, deps } = world();
+  const result = await processDisputeEvent(deps, dispute("WH-D-LOST", "RESOLVED", "RESOLVED_BUYER_FAVOUR", T(5)));
+  assert.equal(result.record.outcome, "dispute_lost_access_revoked");
+  assert.equal(result.record.paypalCancellation, "confirmed");
+  assert.equal(result.retry, false);
+  assert.deepEqual(calls.setPaymentStatus, ["reversed"]);
+  assert.deepEqual(
+    [state.row.status, state.row.expires_at, state.row.access_revoked_reason, state.row.access_revoked_provider_ref],
+    ["cancelled", NOW.toISOString(), "paypal_dispute_lost", SUB]
+  );
+  assert.equal(calls.cancel, 1);
+  assert.ok(REVOKED_OUTCOMES.includes("dispute_lost_access_revoked"), "the renewal guard treats it as revoked");
+});
+
+test("unclear or pending dispute outcomes: review, access untouched, nothing cancelled", async () => {
+  for (const [status, code] of [["RESOLVED", "RESOLVED_WITH_PAYOUT"], ["RESOLVED", "ACCEPTED"], ["RESOLVED", "NONE"], ["RESOLVED", null], ["OTHER", null]]) {
+    const { state, calls, deps } = world();
+    const result = await processDisputeEvent(deps, dispute(`WH-D-${status}-${code}`, status, code, T(5)));
+    assert.equal(result.record.outcome, "needs_review", `${status}/${code}`);
+    assert.match(result.record.reviewReason, /access NOT changed/);
+    assert.deepEqual([calls.revoke.length, calls.cancel, calls.setPaymentStatus.length], [0, 0, 0]);
+    assert.equal(state.row.status, "premium");
+  }
+});
+
+test("out of order: an older dispute event arriving after the loss is ignored; access stays revoked", async () => {
+  const { state, calls, deps } = world();
+  await processDisputeEvent(deps, dispute("WH-D-LOST", "RESOLVED", "RESOLVED_BUYER_FAVOUR", T(5)));
+  const late = await processDisputeEvent(deps, dispute("WH-D-OLD", "UNDER_REVIEW", null, T(2)));
+  assert.equal(late.record.outcome, "stale_event_ignored");
+  assert.equal(state.row.status, "cancelled");
+  assert.equal(calls.cancel, 1);
+});
+
+test("out of order: an older 'open' event after a win is ignored", async () => {
+  const { deps } = world();
+  await processDisputeEvent(deps, dispute("WH-D-WON", "RESOLVED", "RESOLVED_SELLER_FAVOUR", T(5)));
+  assert.equal((await processDisputeEvent(deps, dispute("WH-D-OPEN", "OPEN", null, T(1)))).record.outcome, "stale_event_ignored");
+});
+
+test("a final outcome is never flipped by a later contradicting event - review instead", async () => {
+  {
+    const { state, calls, deps } = world();
+    await processDisputeEvent(deps, dispute("WH-D-WON", "RESOLVED", "RESOLVED_SELLER_FAVOUR", T(5)));
+    const later = await processDisputeEvent(deps, dispute("WH-D-LOST", "RESOLVED", "RESOLVED_BUYER_FAVOUR", T(9)));
+    assert.equal(later.record.outcome, "needs_review");
+    assert.match(later.record.reviewReason, /already won/);
+    assert.deepEqual([state.row.status, calls.cancel], ["premium", 0]);
+  }
+  {
+    const { state, deps } = world();
+    await processDisputeEvent(deps, dispute("WH-D-LOST", "RESOLVED", "RESOLVED_BUYER_FAVOUR", T(5)));
+    const later = await processDisputeEvent(deps, dispute("WH-D-WON", "RESOLVED", "RESOLVED_SELLER_FAVOUR", T(9)));
+    assert.equal(later.record.outcome, "needs_review");
+    assert.equal(state.row.status, "cancelled", "a revocation is never undone by an event");
+  }
+});
+
+test("duplicate dispute event: acknowledged without processing it again", async () => {
+  const { calls, deps } = world();
+  await processDisputeEvent(deps, dispute("WH-D-LOST", "RESOLVED", "RESOLVED_BUYER_FAVOUR", T(5)));
+  const again = await processDisputeEvent(deps, dispute("WH-D-LOST", "RESOLVED", "RESOLVED_BUYER_FAVOUR", T(5)));
+  assert.equal(again.kind, "ignored");
+  assert.deepEqual([calls.revoke.length, calls.cancel, calls.records.length], [1, 1, 1]);
+});
+
+test("same lost-dispute event delivered twice concurrently: revoked once, PayPal ends CANCELLED", async () => {
+  const { state, calls, deps } = world();
+  await Promise.all([1, 2].map(() => processDisputeEvent(deps, dispute("WH-D-LOST", "RESOLVED", "RESOLVED_BUYER_FAVOUR", T(5)))));
+  assert.equal(state.row.status, "cancelled");
+  assert.equal(state.row.access_revoked_reason, "paypal_dispute_lost");
+  assert.equal(state.paypalStatus, "CANCELLED");
+  assert.ok(calls.cancel <= 2);
+});
+
+test("lost dispute but PayPal cancel fails: access revoked, cancellation pending, retried; the retry completes it", async () => {
+  const { state, calls, deps } = world({ cancelBehaviour: "fail" });
+  const first = await processDisputeEvent(deps, dispute("WH-D-LOST", "RESOLVED", "RESOLVED_BUYER_FAVOUR", T(5)));
+  assert.deepEqual([first.record.paypalCancellation, first.retry, state.row.status], ["pending", true, "cancelled"]);
+  state.cancelBehaviour = "ok";
+  const second = await processDisputeEvent(deps, dispute("WH-D-LOST", "RESOLVED", "RESOLVED_BUYER_FAVOUR", T(5)));
+  assert.deepEqual([second.record.paypalCancellation, second.retry], ["confirmed", false]);
+  assert.equal(calls.revoke.length, 1, "revoked once");
+});
+
+test("dispute on a sale we did not record, or on another PayPal subscription: review, nothing revoked", async () => {
+  {
+    const { calls, deps } = world({ payment: null });
+    const r = await processDisputeEvent(deps, dispute("WH-D-X", "RESOLVED", "RESOLVED_BUYER_FAVOUR", T(5)));
+    assert.equal(r.record.outcome, "needs_review");
+    assert.deepEqual([calls.revoke.length, calls.cancel], [0, 0]);
+  }
+  {
+    const { calls, deps } = world({ row: { id: 7, status: "premium", payment_provider: "paypal", paypal_subscription_id: "I-OTHER", expires_at: "2026-12-04T10:00:00.000Z", cancelled_at: null } });
+    const r = await processDisputeEvent(deps, dispute("WH-D-Y", "RESOLVED", "RESOLVED_BUYER_FAVOUR", T(5)));
+    assert.equal(r.record.outcome, "needs_review");
+    assert.match(r.record.reviewReason, /not on linked PayPal subscription/);
+    assert.deepEqual([calls.revoke.length, calls.cancel], [0, 0]);
+  }
+});
+
+test("dispute events without a dispute id or time can't be ordered: review only", async () => {
+  const { calls, deps } = world();
+  const noId = await processDisputeEvent(deps, dispute("WH-D-N1", "OPEN", null, T(1), { dispute_id: undefined }));
+  const noTime = await processDisputeEvent(deps, dispute("WH-D-N2", "RESOLVED", "RESOLVED_BUYER_FAVOUR", undefined));
+  assert.deepEqual([noId.record.outcome, noTime.record.outcome], ["needs_review", "needs_review"]);
+  assert.equal(calls.revoke.length, 0);
+});
+
+test("revocationWrite: marker set once, conditional on the marker read; nothing to write when already revoked and marked", () => {
+  const row = { id: 7, status: "premium", payment_provider: "paypal", paypal_subscription_id: SUB, expires_at: "2026-12-04T10:00:00.000Z", cancelled_at: null };
+  const first = revocationWrite(row, "paypal_full_refund", NOW);
+  assert.equal(first.onlyIfMarkerRef, null);
+  assert.deepEqual([first.fields.status, first.fields.access_revoked_reason, first.fields.access_revoked_provider_ref], ["cancelled", "paypal_full_refund", SUB]);
+  const marked = { ...row, ...first.fields };
+  assert.equal(revocationWrite(marked, "paypal_dispute_lost", NOW), null, "a later revocation keeps the first marker");
+  // A row carrying an older marker for another subscription: replaced, conditionally on that marker.
+  const other = revocationWrite({ ...row, access_revoked_at: NOW.toISOString(), access_revoked_provider_ref: "sub_OLD" }, "paypal_dispute_lost", NOW);
+  assert.equal(other.onlyIfMarkerRef, "sub_OLD");
 });

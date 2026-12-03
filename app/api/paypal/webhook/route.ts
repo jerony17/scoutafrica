@@ -1,13 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "../../../lib/supabaseAdmin";
-import { getAmountForCycle } from "../../../lib/pricing";
 import {
   PAYPAL_CURRENCY,
   PayPalApiError,
   PayPalUnavailableError,
   cancelSubscription,
-  cycleForPlanId,
   getPayPalConfig,
+  planForId,
   getSubscription,
   listSubscriptionTransactions,
   verifyWebhookSignature,
@@ -21,13 +20,17 @@ import {
   laterExpiry,
   paidUntil,
   type PayPalBillingCycle,
+  type PayPalPlan,
   type PayPalTransaction,
 } from "../../../lib/paypalBilling";
 import {
+  REVOKED_OUTCOMES,
   guardRevokedRenewal,
+  processDisputeEvent,
   processRefundEvent,
+  type DisputeDeps,
   type PayPalCancellation,
-  type RefundDeps,
+  type RefundResult,
   type RevokedRenewalDeps,
 } from "../../../lib/paypalRefunds";
 import { OUTGOING_TIMEOUT_MS } from "../../../lib/httpTimeout";
@@ -193,6 +196,12 @@ async function handleDelivery(request: NextRequest, log: DeliveryLog): Promise<N
         await handleRefundOrReversal(config, event, log);
         break;
 
+      case "CUSTOMER.DISPUTE.CREATED":
+      case "CUSTOMER.DISPUTE.UPDATED":
+      case "CUSTOMER.DISPUTE.RESOLVED":
+        await handleDispute(config, event, log);
+        break;
+
       default:
         // BILLING.SUBSCRIPTION.CREATED and every other type: nothing to do.
         // A created/approved subscription has not been paid for.
@@ -226,29 +235,32 @@ interface OwnedSubscription {
   subscription: PayPalSubscription;
   userId: string;
   cycle: PayPalBillingCycle;
+  // The registered plan the subscription is on: its own amount is what a
+  // payment must match (legacy plans keep their original price).
+  plan: PayPalPlan;
 }
 
 // Re-fetches the subscription from PayPal and checks it is one of ours:
-// a configured ScoutAfrica plan, carrying a ScoutAfrica user id that we
-// set ourselves as custom_id when creating it.
+// a registered ScoutAfrica plan (lib/paypal.ts plan registry), carrying a
+// ScoutAfrica user id that we set ourselves as custom_id when creating it.
 async function fetchOwnedSubscription(config: PayPalConfig, subscriptionId: string): Promise<OwnedSubscription> {
   const subscription = await getSubscription(config, subscriptionId);
 
-  const cycle = cycleForPlanId(config, subscription.plan_id);
-  if (!cycle) {
+  const plan = planForId(config, subscription.plan_id);
+  if (!plan) {
     throw new IgnoredEvent(`subscription ${subscription.id} uses plan ${subscription.plan_id ?? "?"}, not a ScoutAfrica plan`);
   }
   if (!isUserId(subscription.custom_id)) {
     throw new IgnoredEvent(`subscription ${subscription.id} has no valid ScoutAfrica user id in custom_id`);
   }
 
-  return { subscription, userId: subscription.custom_id, cycle };
+  return { subscription, userId: subscription.custom_id, cycle: plan.cycle, plan };
 }
 
 async function loadSubscriptionRow(userId: string) {
   const { data, error } = await supabaseAdmin
     .from("subscriptions")
-    .select("id, status, expires_at, payment_provider, paypal_subscription_id, started_at, cancelled_at")
+    .select("id, status, expires_at, payment_provider, paypal_subscription_id, started_at, cancelled_at, access_revoked_at, access_revoked_provider_ref")
     .eq("user_id", userId)
     .abortSignal(dbDeadline())
     .maybeSingle();
@@ -288,8 +300,9 @@ async function handlePaymentCompleted(config: PayPalConfig, event: PayPalWebhook
     throw new IgnoredEvent("payment event has no transaction id or billing_agreement_id");
   }
 
-  const { subscription, userId, cycle } = await fetchOwnedSubscription(config, subscriptionId);
-  const expectedAmount = getAmountForCycle(PAYPAL_CURRENCY, cycle);
+  const { subscription, userId, cycle, plan } = await fetchOwnedSubscription(config, subscriptionId);
+  // The subscription's own plan price, never the current new-sale price.
+  const expectedAmount = plan.amount;
 
   const now = new Date();
   const transactions = await listSubscriptionTransactions(
@@ -300,7 +313,7 @@ async function handlePaymentCompleted(config: PayPalConfig, event: PayPalWebhook
   );
 
   const check = findConfirmedPayment(transactions, transactionId, {
-    currency: PAYPAL_CURRENCY,
+    currency: plan.currency,
     amount: expectedAmount,
   });
 
@@ -341,6 +354,17 @@ async function handlePaymentCompleted(config: PayPalConfig, event: PayPalWebhook
   }
 
   const row = await loadSubscriptionRow(userId);
+
+  // The row carries the permanent revocation marker for this subscription
+  // but the refund/dispute record isn't written yet (that delivery is still
+  // finishing). Never grant; answer 500 so PayPal redelivers and the guard
+  // above then handles it (cancel + flag for a manual refund). The database
+  // trigger would refuse the write below anyway.
+  if (row?.access_revoked_at && row.access_revoked_provider_ref === subscription.id) {
+    log.outcome = "renewal_blocked_after_revocation";
+    log.needs_review = true;
+    throw new Error(`subscription ${subscription.id} is revoked on ScoutAfrica - renewal ${transactionId} not applied; PayPal will redeliver`);
+  }
 
   // Never take over a live subscription from another provider, and never
   // replace a paid-up PayPal subscription with a second one (checkout
@@ -421,7 +445,7 @@ function revokedRenewalDeps(config: PayPalConfig): RevokedRenewalDeps {
         .from("paypal_refund_events")
         .select("id, paypal_event_id, review_reason")
         .eq("paypal_subscription_id", paypalSubscriptionId)
-        .eq("outcome", "access_revoked")
+        .in("outcome", [...REVOKED_OUTCOMES])
         .order("created_at", { ascending: false })
         .limit(1)
         .abortSignal(dbDeadline());
@@ -455,7 +479,7 @@ async function handleSubscriptionLifecycle(config: PayPalConfig, event: PayPalWe
     throw new IgnoredEvent("subscription event has no resource id");
   }
 
-  const { subscription, userId, cycle } = await fetchOwnedSubscription(config, subscriptionId);
+  const { subscription, userId, plan } = await fetchOwnedSubscription(config, subscriptionId);
   const row = await loadSubscriptionRow(userId);
 
   if (!row || row.payment_provider !== "paypal" || row.paypal_subscription_id !== subscription.id) {
@@ -499,8 +523,8 @@ async function handleSubscriptionLifecycle(config: PayPalConfig, event: PayPalWe
         subscription_id: row.id,
         payment_provider: "paypal",
         payment_method: "paypal",
-        amount: getAmountForCycle(PAYPAL_CURRENCY, cycle),
-        currency: PAYPAL_CURRENCY,
+        amount: plan.amount,
+        currency: plan.currency,
         transaction_reference: `failed:${event.id}`,
         payment_status: "failed",
         payment_date: new Date().toISOString(),
@@ -512,14 +536,16 @@ async function handleSubscriptionLifecycle(config: PayPalConfig, event: PayPalWe
   }
 }
 
-// === PAYMENT.SALE.REFUNDED / REVERSED ===
+// === PAYMENT.SALE.REFUNDED / REVERSED and CUSTOMER.DISPUTE.* ===
 // Policy and verification rules live in lib/paypalRefunds.ts (unit-tested);
 // this only supplies the real Supabase and PayPal calls. A confirmed full
-// refund or reversal revokes Premium and cancels the subscription; a
-// partial refund keeps both; anything unconfirmed is recorded in
-// paypal_refund_events as needs_review without touching access.
-async function handleRefundOrReversal(config: PayPalConfig, event: PayPalWebhookEvent, log: DeliveryLog) {
-  const deps: RefundDeps = {
+// refund of the latest payment, or a lost dispute, revokes Premium (with the
+// permanent revocation marker) and cancels the subscription; a partial
+// refund, a refund of an older payment, an open or won dispute keep both; a
+// reversal and anything unconfirmed or unclear is recorded in
+// paypal_refund_events for review without touching access.
+function adjustmentDeps(config: PayPalConfig): DisputeDeps {
+  return {
     async findRecordedPayment(saleIds) {
       const { data, error } = await supabaseAdmin
         .from("payment_history")
@@ -542,7 +568,7 @@ async function handleRefundOrReversal(config: PayPalConfig, event: PayPalWebhook
     async loadSubscriptionRow(rowId) {
       const { data, error } = await supabaseAdmin
         .from("subscriptions")
-        .select("id, status, payment_provider, paypal_subscription_id, expires_at, cancelled_at")
+        .select("id, status, payment_provider, paypal_subscription_id, expires_at, cancelled_at, access_revoked_at, access_revoked_provider_ref")
         .eq("id", rowId)
         .abortSignal(dbDeadline())
         .maybeSingle();
@@ -564,12 +590,16 @@ async function handleRefundOrReversal(config: PayPalConfig, event: PayPalWebhook
         .abortSignal(dbDeadline());
       if (error) throw error;
     },
-    async revokeAccess(rowId, update) {
-      const { error } = await supabaseAdmin
+    async revokeAccess(rowId, write) {
+      // Conditional on the marker the row carried when read: a concurrent
+      // delivery that already set it makes this match nothing.
+      let query = supabaseAdmin
         .from("subscriptions")
-        .update({ ...update, updated_at: new Date().toISOString() })
-        .eq("id", rowId)
-        .abortSignal(dbDeadline());
+        .update({ ...write.fields, updated_at: new Date().toISOString() })
+        .eq("id", rowId);
+      if (write.onlyIfMarkerRef === null) query = query.is("access_revoked_at", null);
+      else if (write.onlyIfMarkerRef !== undefined) query = query.eq("access_revoked_provider_ref", write.onlyIfMarkerRef);
+      const { error } = await query.abortSignal(dbDeadline());
       if (error) throw error;
     },
     async recordOutcome(record) {
@@ -584,16 +614,62 @@ async function handleRefundOrReversal(config: PayPalConfig, event: PayPalWebhook
           outcome: record.outcome,
           paypal_cancellation: record.paypalCancellation,
           review_reason: record.reviewReason,
+          ...(record.disputeId !== undefined
+            ? {
+                dispute_id: record.disputeId,
+                dispute_status: record.disputeStatus ?? null,
+                dispute_outcome: record.disputeOutcome ?? null,
+                event_time: record.eventTime ?? null,
+              }
+            : {}),
           updated_at: new Date().toISOString(),
         },
         { onConflict: "paypal_event_id" }
       ).abortSignal(dbDeadline());
       if (error) throw error;
     },
+    async findRecordedEvent(eventId) {
+      const { data, error } = await supabaseAdmin
+        .from("paypal_refund_events")
+        .select("outcome, paypal_cancellation")
+        .eq("paypal_event_id", eventId)
+        .abortSignal(dbDeadline())
+        .maybeSingle();
+      if (error) throw error;
+      return data ? { outcome: data.outcome, paypalCancellation: data.paypal_cancellation } : null;
+    },
+    async hasLaterPayment(rowId, saleId, paidAt) {
+      const { data, error } = await supabaseAdmin
+        .from("payment_history")
+        .select("id")
+        .eq("subscription_id", rowId)
+        .eq("payment_provider", "paypal")
+        .neq("transaction_reference", saleId)
+        .in("payment_status", ["success", "partially_refunded"])
+        .gt("payment_date", paidAt.toISOString())
+        .limit(1)
+        .abortSignal(dbDeadline());
+      if (error) throw error;
+      return (data?.length ?? 0) > 0;
+    },
+    async latestDisputeEvent(disputeId, exceptEventId) {
+      const { data, error } = await supabaseAdmin
+        .from("paypal_refund_events")
+        .select("event_time, outcome")
+        .eq("dispute_id", disputeId)
+        .neq("paypal_event_id", exceptEventId)
+        .order("event_time", { ascending: false, nullsFirst: false })
+        .limit(1)
+        .abortSignal(dbDeadline());
+      if (error) throw error;
+      const row = data?.[0];
+      return row ? { eventTime: row.event_time, outcome: row.outcome } : null;
+    },
     now: () => new Date(),
   };
+}
 
-  const result = await processRefundEvent(deps, event);
+function finishAdjustment(result: RefundResult, log: DeliveryLog) {
   if (result.kind === "ignored") {
     throw new IgnoredEvent(result.reason);
   }
@@ -601,12 +677,21 @@ async function handleRefundOrReversal(config: PayPalConfig, event: PayPalWebhook
   const { record } = result;
   log.outcome = record.outcome;
   log.cancellation = record.paypalCancellation;
-  log.needs_review = record.outcome === "needs_review" || record.paypalCancellation === "pending";
+  log.needs_review = record.outcome === "needs_review" || record.outcome === "reversal_recorded" || record.paypalCancellation === "pending";
   log.detail =
+    (record.disputeId ? `dispute ${record.disputeId} (${record.disputeStatus ?? "?"}${record.disputeOutcome ? ` / ${record.disputeOutcome}` : ""}), ` : "") +
     `sale ${record.saleId ?? "?"}, subscription ${record.paypalSubscriptionId ?? "?"}` +
     (record.reviewReason ? ` - ${record.reviewReason}` : "");
 
   if (result.retry) {
-    throw new Error("refund/reversal not fully processed yet - PayPal will redeliver"); // 500 -> PayPal retries
+    throw new Error("refund/dispute not fully processed yet - PayPal will redeliver"); // 500 -> PayPal retries
   }
+}
+
+async function handleRefundOrReversal(config: PayPalConfig, event: PayPalWebhookEvent, log: DeliveryLog) {
+  finishAdjustment(await processRefundEvent(adjustmentDeps(config), event), log);
+}
+
+async function handleDispute(config: PayPalConfig, event: PayPalWebhookEvent, log: DeliveryLog) {
+  finishAdjustment(await processDisputeEvent(adjustmentDeps(config), event), log);
 }

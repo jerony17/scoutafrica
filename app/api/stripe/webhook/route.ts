@@ -3,9 +3,18 @@ import Stripe from "stripe";
 import { stripe } from "../../../lib/stripe";
 import { supabaseAdmin } from "../../../lib/supabaseAdmin";
 import {
+  PAST_DUE_FROM_STATUSES,
+  accessAfterInvoicePaid,
+  checkoutActivation,
+  eventCreatedIso,
+  invoicePaidAtIso,
   isCheckoutSessionPaid,
+  isStripeSubscriptionEnded,
   mapStripeSubscriptionStatus,
+  mustCancelAtStripe,
   shouldApplySubscriptionUpdate,
+  stripeAmountToMajor,
+  type StripeApplyResult,
 } from "../../../lib/stripeBilling";
 
 const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET!;
@@ -54,11 +63,21 @@ export async function POST(request: NextRequest) {
         break;
 
       case "invoice.payment_succeeded":
-        await handleInvoicePaymentSucceeded(event.data.object as Stripe.Invoice);
+        await handleInvoicePaymentSucceeded(event, event.data.object as Stripe.Invoice);
         break;
 
       case "invoice.payment_failed":
         await handleInvoicePaymentFailed(event.data.object as Stripe.Invoice);
+        break;
+
+      case "charge.refunded":
+        await handleChargeRefunded(event, event.data.object as Stripe.Charge);
+        break;
+
+      case "charge.dispute.created":
+      case "charge.dispute.updated":
+      case "charge.dispute.closed":
+        await handleDispute(event, event.data.object as Stripe.Dispute);
         break;
 
       default:
@@ -139,9 +158,40 @@ async function handleCheckoutCompleted(session: Stripe.Checkout.Session) {
   // cycle, and the real current_period_end - none of these are present
   // on the checkout session object itself.
   const subscription = await stripe.subscriptions.retrieve(subscriptionId);
+
+  // Stripe redelivers this event, and can deliver it late. Judge it by the
+  // subscription's current state and this user's current row (rules in
+  // lib/stripeBilling.ts): an ended or already-cancelled subscription is
+  // never brought back, and a row still live through another subscription
+  // is never overwritten. Acknowledged with 200 - redelivery won't change it.
+  const { data: existing, error: existingError } = await supabaseAdmin
+    .from("subscriptions")
+    .select("status, expires_at, payment_provider, stripe_subscription_id, started_at")
+    .eq("user_id", userId)
+    .maybeSingle();
+
+  if (existingError) {
+    console.error("Failed to load subscription on checkout completion:", existingError);
+    throw existingError; // triggers the 500 -> Stripe retry path in the outer catch
+  }
+
+  const activation = checkoutActivation(existing, subscriptionId, subscription.status, subscription.cancel_at_period_end);
+  if (!activation.activate) {
+    const message =
+      `checkout.session.completed ${session.id} for user ${userId} (subscription ${subscriptionId}) NOT applied: ` +
+      `${activation.reason}.`;
+    if (activation.needsReview) {
+      console.error(`${message} NEEDS REVIEW: cancel and refund one of the subscriptions manually.`);
+    } else {
+      console.warn(message);
+    }
+    return;
+  }
+
   const priceId = subscription.items.data[0]?.price.id || null;
   const currentPeriodEnd = new Date(subscription.items.data[0].current_period_end * 1000);
   const { plan, billing_cycle } = derivePlanFields(subscription);
+  const sameSubscription = existing?.stripe_subscription_id === subscriptionId;
 
   // currency/amount are only available from our own Checkout Session
   // metadata (set in create-checkout-session/route.ts) - Stripe's
@@ -156,9 +206,9 @@ async function handleCheckoutCompleted(session: Stripe.Checkout.Session) {
     .upsert(
       {
         user_id: userId,
-        status: "premium", // matches the existing, already-tested is_user_premium() check -
-                            // NOT "active", to avoid silently breaking the Premium badge and
-                            // existing access checks that already look for this exact value
+        status: activation.activate, // "premium" (or "renewing" if already set to cancel at
+                                     // period end) - the values is_user_premium() checks,
+                                     // NOT Stripe's "active"
         plan,
         billing_cycle,
         currency,
@@ -168,7 +218,8 @@ async function handleCheckoutCompleted(session: Stripe.Checkout.Session) {
         stripe_customer_id: customerId,
         stripe_subscription_id: subscriptionId,
         price_id: priceId,
-        started_at: new Date().toISOString(),
+        // A redelivery for the same subscription keeps its original start.
+        started_at: sameSubscription && existing?.started_at ? existing.started_at : new Date().toISOString(),
         expires_at: currentPeriodEnd.toISOString(), // this column already IS "current_period_end"
         cancelled_at: null,
         updated_at: new Date().toISOString(),
@@ -215,13 +266,20 @@ async function handleCheckoutCompleted(session: Stripe.Checkout.Session) {
     return;
   }
 
+  // What Stripe actually charged for this session; our own metadata only
+  // as a fallback if Stripe did not include it.
+  const charged =
+    typeof session.amount_total === "number" && session.currency
+      ? { amount: stripeAmountToMajor(session.amount_total, session.currency), currency: session.currency.toUpperCase() }
+      : null;
+
   const { error: paymentHistoryError } = await supabaseAdmin.from("payment_history").upsert(
     {
       subscription_id: subscriptionRow.id,
       payment_provider: "stripe",
       payment_method: "card",
-      amount: amount ?? 0,
-      currency: currency ?? "JPY",
+      amount: charged?.amount ?? amount ?? 0,
+      currency: charged?.currency ?? currency ?? "JPY",
       transaction_reference: invoiceId,
       payment_status: "success",
       payment_date: new Date().toISOString(),
@@ -280,7 +338,7 @@ async function handleSubscriptionUpdated(subscription: Stripe.Subscription) {
   const currentPeriodEnd = new Date(subscription.items.data[0].current_period_end * 1000);
   const { plan, billing_cycle } = derivePlanFields(subscription);
 
-  const { error } = await supabaseAdmin
+  let update = supabaseAdmin
     .from("subscriptions")
     .update({
       status,
@@ -292,6 +350,11 @@ async function handleSubscriptionUpdated(subscription: Stripe.Subscription) {
       updated_at: new Date().toISOString(),
     })
     .eq("id", row.id);
+  // Same guard, applied in the write itself: if a deletion cancelled the
+  // row after it was read above, this update matches nothing.
+  if (status !== "cancelled") update = update.neq("status", "cancelled");
+
+  const { error } = await update;
 
   if (error) {
     console.error("Failed to update subscription on customer.subscription.updated:", error);
@@ -332,15 +395,108 @@ async function handleSubscriptionDeleted(subscription: Stripe.Subscription) {
   }
 }
 
+// === Database functions (migration 058) ===
+// Renewals, refunds and disputes are applied by locked database functions:
+// each records the Stripe event id (a redelivery returns 'duplicate_event'
+// and changes nothing), locks the subscription row so simultaneous events
+// for the same subscription run one after another, and refuses to restore
+// Premium to a revoked subscription. This route only gathers the Stripe
+// facts, calls the function, then acts on the outcome.
+async function applyInDatabase(fn: "stripe_apply_renewal" | "stripe_apply_payment_adjustment", args: Record<string, unknown>) {
+  const { data, error } = await supabaseAdmin.rpc(fn, args);
+  if (error) {
+    console.error(`${fn} failed:`, error);
+    throw error; // 500 -> Stripe retries; nothing was committed
+  }
+  return data as StripeApplyResult;
+}
+
+async function afterApplied(event: Stripe.Event, subscriptionId: string, result: StripeApplyResult) {
+  const line = JSON.stringify({
+    msg: "stripe_webhook",
+    event_id: event.id,
+    event_type: event.type,
+    stripe_subscription_id: subscriptionId,
+    outcome: result.outcome,
+    previous_outcome: result.previous_outcome ?? undefined,
+    needs_review: result.needs_review ?? false,
+  });
+  if (result.needs_review) {
+    console.error(`${line} NEEDS REVIEW (see stripe_webhook_events.detail)`);
+  } else {
+    console.log(line);
+  }
+
+  if (mustCancelAtStripe(result)) {
+    await ensureStripeSubscriptionCancelled(subscriptionId, event.id);
+  }
+}
+
+// Stops future charges on a revoked subscription. Safe to repeat: it checks
+// Stripe's current state first and treats "already cancelled" as done. No
+// fixed idempotency key on purpose: Stripe replays a stored error for the
+// same key for 24 hours, which would block the retry below.
+// If the cancellation fails, this throws: the webhook answers 500, Stripe
+// redelivers the event, the database returns the first delivery's revoked
+// outcome (access stays revoked), and the cancellation is tried again.
+async function ensureStripeSubscriptionCancelled(subscriptionId: string, eventId: string) {
+  let subscription: Stripe.Subscription;
+  try {
+    subscription = await stripe.subscriptions.retrieve(subscriptionId);
+  } catch (err) {
+    if ((err as { code?: string }).code === "resource_missing") {
+      console.error(
+        `Revoked Stripe subscription ${subscriptionId} (event ${eventId}) was not found at Stripe - NEEDS REVIEW: ` +
+          "confirm it is not billing on another Stripe account."
+      );
+      return;
+    }
+    throw err;
+  }
+  if (isStripeSubscriptionEnded(subscription.status)) return;
+
+  try {
+    await stripe.subscriptions.cancel(subscriptionId);
+    console.log(JSON.stringify({ msg: "stripe_subscription_cancelled_after_revocation", stripe_subscription_id: subscriptionId, event_id: eventId }));
+  } catch (err) {
+    // A simultaneous delivery may have cancelled it first.
+    const latest = await stripe.subscriptions.retrieve(subscriptionId).catch(() => null);
+    if (latest && isStripeSubscriptionEnded(latest.status)) return;
+    console.error(
+      `Stripe subscription ${subscriptionId} is revoked on ScoutAfrica but could NOT be cancelled at Stripe ` +
+        `(event ${eventId}); answering 500 so Stripe redelivers and the cancellation is retried.`,
+      err
+    );
+    throw err;
+  }
+}
+
+// The paid subscription invoice behind a payment (PaymentIntent). Charges no
+// longer carry their invoice (Stripe API 2025-03-31 and later); the
+// InvoicePayment list links them. null for a payment that is not an invoice's.
+async function invoiceForPaymentIntent(paymentIntentId: string): Promise<Stripe.Invoice | null> {
+  const payments = await stripe.invoicePayments.list({
+    payment: { type: "payment_intent", payment_intent: paymentIntentId },
+    limit: 1,
+  });
+  const invoiceRef = payments.data[0]?.invoice;
+  if (!invoiceRef) return null;
+  return stripe.invoices.retrieve(typeof invoiceRef === "string" ? invoiceRef : invoiceRef.id!);
+}
+
+const idOf = (ref: string | { id: string } | null | undefined) => (typeof ref === "string" ? ref : (ref?.id ?? null));
+
 // === invoice.payment_succeeded ===
-// Fires on the initial invoice AND every successful renewal. Keeps
-// status as premium (in case it had drifted to past_due after a
-// previous failed attempt that has now succeeded), refreshes the expiry
-// date, and re-derives plan/billing_cycle for the same robustness reason
-// as customer.subscription.updated above - this event can also arrive
-// for a renewal without customer.subscription.updated necessarily having
-// run first.
-async function handleInvoicePaymentSucceeded(invoice: Stripe.Invoice) {
+// Fires on the initial invoice AND every successful renewal. Records the
+// payment and - if allowed - grants or extends Premium, refreshing the expiry
+// and plan/billing_cycle. Two layers decide:
+//   - Stripe's CURRENT subscription state (lib/stripeBilling.ts
+//     accessAfterInvoicePaid): an invoice arriving after the subscription
+//     ended grants nothing.
+//   - the database (stripe_apply_renewal), under the row lock: nothing is
+//     granted to a revoked subscription, a cancelled row, a refunded or
+//     reversed invoice, or a PayPal row; the event id is recorded once.
+async function handleInvoicePaymentSucceeded(event: Stripe.Event, invoice: Stripe.Invoice) {
   const customerId = typeof invoice.customer === "string" ? invoice.customer : null;
   if (!customerId) return;
 
@@ -351,75 +507,118 @@ async function handleInvoicePaymentSucceeded(invoice: Stripe.Invoice) {
   }
 
   const subscription = await stripe.subscriptions.retrieve(subscriptionId);
-  const currentPeriodEnd = new Date(subscription.items.data[0].current_period_end * 1000).toISOString();
+  const grant = accessAfterInvoicePaid(null, subscription.status, subscription.cancel_at_period_end);
   const planFields = derivePlanFields(subscription);
+  const periodEnd = subscription.items.data[0]?.current_period_end;
 
-  const { data: existing } = await supabaseAdmin
-    .from("subscriptions")
-    .select("id, currency, payment_provider")
-    .eq("stripe_subscription_id", subscriptionId)
-    .maybeSingle();
+  const result = await applyInDatabase("stripe_apply_renewal", {
+    p_event_id: event.id,
+    p_event_type: event.type,
+    p_event_created: eventCreatedIso(event.created),
+    p_stripe_subscription_id: subscriptionId,
+    p_invoice_id: invoice.id,
+    p_grant_status: grant && periodEnd ? grant : null,
+    p_plan: planFields.plan,
+    p_billing_cycle: planFields.billing_cycle,
+    p_period_end: periodEnd ? new Date(periodEnd * 1000).toISOString() : null,
+    p_amount: stripeAmountToMajor(invoice.amount_paid || 0, invoice.currency),
+    p_currency: invoice.currency,
+    p_paid_at: invoicePaidAtIso(invoice.status_transitions?.paid_at, new Date()),
+  });
 
-  if (existing?.payment_provider === "paypal") {
-    // Stripe took a payment from someone whose membership is now PayPal -
-    // don't touch their PayPal record; flag it for a manual refund.
-    console.error(
-      `Stripe invoice ${invoice.id} (customer ${customerId}) paid, but this user's subscription is now PayPal - ` +
-        "NOT applied. Cancel the old Stripe subscription and refund this invoice manually."
+  if (result.outcome === "not_linked") {
+    // Not linked yet: for a first invoice, checkout.session.completed links
+    // the row and records this same invoice.
+    console.warn(`invoice.payment_succeeded ${invoice.id}: subscription ${subscriptionId} is not linked to a user - nothing to update.`);
+  } else if (result.outcome === "payment_recorded_access_unchanged") {
+    console.warn(
+      `invoice.payment_succeeded ${invoice.id}: subscription ${subscriptionId} is ${subscription.status} at Stripe - ` +
+        "payment recorded, access NOT changed."
     );
+  }
+  await afterApplied(event, subscriptionId, result);
+}
+
+// === charge.refunded ===
+// Full refund of the latest paid invoice -> Premium revoked and the Stripe
+// subscription cancelled. Partial refund, or a refund of an older invoice
+// while a newer one is paid -> Premium kept. The charge is re-read from
+// Stripe so the cumulative refunded amount is current even when refund
+// events arrive out of order. A refund arriving before its invoice was
+// recorded is recorded by the database function, so the late invoice event
+// can no longer grant access.
+async function handleChargeRefunded(event: Stripe.Event, eventCharge: Stripe.Charge) {
+  const charge = await stripe.charges.retrieve(eventCharge.id);
+  const paymentIntentId = idOf(charge.payment_intent);
+  const invoice = paymentIntentId ? await invoiceForPaymentIntent(paymentIntentId) : null;
+  const subscriptionId = invoice ? invoiceSubscriptionId(invoice) : null;
+  if (!invoice || !subscriptionId) {
+    console.warn(`charge.refunded ${charge.id}: not a subscription invoice payment - nothing to update.`);
     return;
   }
 
-  const { error } = await supabaseAdmin
-    .from("subscriptions")
-    .update({
-      status: "premium",
-      ...(planFields.plan ? { plan: planFields.plan } : {}),
-      ...(planFields.billing_cycle ? { billing_cycle: planFields.billing_cycle } : {}),
-      expires_at: currentPeriodEnd,
-      updated_at: new Date().toISOString(),
-    })
-    .eq("stripe_subscription_id", subscriptionId)
-    .or(NOT_A_PAYPAL_ROW);
+  const result = await applyInDatabase("stripe_apply_payment_adjustment", {
+    p_event_id: event.id,
+    p_event_type: event.type,
+    p_event_created: eventCreatedIso(event.created),
+    p_adjustment: "refund",
+    p_stripe_subscription_id: subscriptionId,
+    p_invoice_id: invoice.id,
+    p_charge_id: charge.id,
+    p_currency: charge.currency,
+    p_invoice_amount: stripeAmountToMajor(invoice.amount_paid || 0, invoice.currency),
+    p_invoice_paid_at: invoicePaidAtIso(invoice.status_transitions?.paid_at, new Date(charge.created * 1000)),
+    p_invoice_amount_paid_minor: charge.amount_captured || charge.amount,
+    p_amount_refunded_minor: charge.amount_refunded,
+  });
+  await afterApplied(event, subscriptionId, result);
+}
 
-  if (error) {
-    console.error("Failed to update subscription on invoice.payment_succeeded:", error);
-    throw error;
+// === charge.dispute.created / updated / closed ===
+// Open (needs_response, under_review, warning_*) -> Premium kept. Won or
+// closed without loss -> kept. Lost -> Premium revoked and the Stripe
+// subscription cancelled. The database applies dispute events in Stripe's
+// event order (an older event never overwrites a newer status) and treats
+// won/lost as final.
+async function handleDispute(event: Stripe.Event, dispute: Stripe.Dispute) {
+  const chargeId = idOf(dispute.charge);
+  let paymentIntentId = idOf(dispute.payment_intent);
+  if (!paymentIntentId && chargeId) {
+    const charge = await stripe.charges.retrieve(chargeId);
+    paymentIntentId = idOf(charge.payment_intent);
+  }
+  const invoice = paymentIntentId ? await invoiceForPaymentIntent(paymentIntentId) : null;
+  const subscriptionId = invoice ? invoiceSubscriptionId(invoice) : null;
+  if (!invoice || !subscriptionId || !chargeId) {
+    console.warn(`${event.type} ${dispute.id}: not a subscription invoice payment - nothing to update.`);
+    return;
   }
 
-  if (existing) {
-    // Same shared unique index as handleCheckoutCompleted above
-    // (payment_history_provider_reference_unique, migration 044) - if
-    // this is the initial payment and checkout.session.completed's
-    // handler already recorded it under this same invoice.id, this
-    // upsert safely no-ops instead of creating a duplicate row. For a
-    // renewal, invoice.id is a new, distinct invoice every period, so a
-    // fresh row is still inserted exactly as before.
-    const { error: paymentHistoryError } = await supabaseAdmin.from("payment_history").upsert(
-      {
-        subscription_id: existing.id,
-        payment_provider: "stripe",
-        payment_method: "card",
-        amount: (invoice.amount_paid || 0) / (existing.currency === "JPY" ? 1 : 100),
-        currency: existing.currency || "JPY",
-        transaction_reference: invoice.id,
-        payment_status: "success",
-        payment_date: new Date().toISOString(),
-      },
-      { onConflict: "payment_provider,transaction_reference", ignoreDuplicates: true }
-    );
-
-    if (paymentHistoryError) {
-      console.error("Failed to record payment_history on invoice.payment_succeeded:", paymentHistoryError);
-      throw paymentHistoryError;
-    }
-  }
+  const result = await applyInDatabase("stripe_apply_payment_adjustment", {
+    p_event_id: event.id,
+    p_event_type: event.type,
+    p_event_created: eventCreatedIso(event.created),
+    p_adjustment: "dispute",
+    p_stripe_subscription_id: subscriptionId,
+    p_invoice_id: invoice.id,
+    p_charge_id: chargeId,
+    p_currency: dispute.currency,
+    p_invoice_amount: stripeAmountToMajor(invoice.amount_paid || 0, invoice.currency),
+    p_invoice_paid_at: invoicePaidAtIso(invoice.status_transitions?.paid_at, new Date()),
+    p_dispute_id: dispute.id,
+    p_dispute_status: dispute.status,
+    p_dispute_amount: stripeAmountToMajor(dispute.amount, dispute.currency),
+    p_dispute_reason: dispute.reason ?? null,
+  });
+  await afterApplied(event, subscriptionId, result);
 }
 
 // === invoice.payment_failed ===
 // Fails closed by design: access is revoked (status = past_due, not
 // counted as premium by is_user_premium()) rather than silently kept
 // active during a billing problem. Adjust if you want a grace period.
+// Only a live row moves to past_due: a cancelled row stays cancelled, so a
+// late failure can't reopen it for a later 'active' update.
 async function handleInvoicePaymentFailed(invoice: Stripe.Invoice) {
   const subscriptionId = invoiceSubscriptionId(invoice);
   if (!subscriptionId) return; // one-off invoice - no subscription to mark
@@ -431,7 +630,8 @@ async function handleInvoicePaymentFailed(invoice: Stripe.Invoice) {
       updated_at: new Date().toISOString(),
     })
     .eq("stripe_subscription_id", subscriptionId)
-    .or(NOT_A_PAYPAL_ROW);
+    .or(NOT_A_PAYPAL_ROW)
+    .in("status", [...PAST_DUE_FROM_STATUSES]);
 
   if (error) {
     console.error("Failed to update subscription on invoice.payment_failed:", error);

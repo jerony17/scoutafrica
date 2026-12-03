@@ -1,55 +1,47 @@
-// Single source of truth for plan pricing across the whole subscription
-// system - the checkout API routes and the /upgrade UI both import this,
-// rather than each hardcoding amounts separately.
+// Single source of truth for plan pricing - the checkout API routes, the
+// /upgrade page and the PayPal plan registry all import this rather than
+// hardcoding amounts.
 //
-// IMPORTANT, please read before going live: these are FIXED price points
-// per currency, not live foreign-exchange conversion. True "automatic"
-// currency detection/conversion (e.g. Stripe's Adaptive Pricing) requires
-// account-level configuration in the Stripe Dashboard that only you can
-// do (see PAYMENT_SETUP.md). This file's currency map is the fallback/
-// baseline used by both providers and by the client-side currency
-// detector in lib/currency.ts.
+// New customers are offered exactly ONE plan (NEW_SALE_PRICE). The old
+// multi-currency monthly/annual price list is gone: no new sale can be made
+// at a legacy price. Existing subscribers keep the price they signed up at:
+//   - Stripe renewals never read this file (plan, cycle and amount come from
+//     the subscription and invoice at Stripe);
+//   - PayPal renewals are validated against LEGACY_PAYPAL_PRICES below.
 
 export type BillingCycle = "monthly" | "annual";
-export type SupportedCurrency = "JPY" | "NGN" | "USD" | "GBP" | "EUR";
 
-export interface PricePoint {
-  currency: SupportedCurrency;
-  monthly: number;
-  annual: number;
+// === New sales ===
+// USD 54 per year, tax included in that price (no tax is added on top).
+// No monthly plan and no other currency for new sales.
+export const NEW_SALE_PRICE = {
+  currency: "USD",
+  cycle: "annual",
+  amount: 54,
+  taxInclusive: true,
+} as const satisfies { currency: string; cycle: BillingCycle; amount: number; taxInclusive: boolean };
+
+// The new-sale amount for this currency and cycle, or null when that
+// combination is not sold to new customers.
+export function getNewSaleAmount(currency: string, cycle: string): number | null {
+  return currency === NEW_SALE_PRICE.currency && cycle === NEW_SALE_PRICE.cycle ? NEW_SALE_PRICE.amount : null;
 }
 
-// Base plan, in Japanese Yen - ScoutAfrica's home-market pricing.
-export const BASE_CURRENCY: SupportedCurrency = "JPY";
-export const BASE_PRICE_MONTHLY = 2500;
-export const BASE_PRICE_ANNUAL = 27000;
+// === Legacy ===
+// What the original PayPal plans (PAYPAL_PLAN_ID_MONTHLY / _ANNUAL) charge.
+// Their renewals are validated against these, so they must never change
+// while any subscriber is still on those plans. Never offered to new customers.
+export const LEGACY_PAYPAL_PRICES: Readonly<Record<BillingCycle, number>> = Object.freeze({
+  monthly: 16,
+  annual: 170,
+});
 
-// Fixed price points per currency. These are illustrative, reasonable
-// approximations - YOU must review and adjust these to real, current
-// figures before launch. Do not rely on them being FX-accurate.
-export const PRICE_POINTS: Record<SupportedCurrency, PricePoint> = {
-  JPY: { currency: "JPY", monthly: 2500, annual: 27000 },
-  USD: { currency: "USD", monthly: 16, annual: 170 },
-  GBP: { currency: "GBP", monthly: 13, annual: 135 },
-  EUR: { currency: "EUR", monthly: 15, annual: 155 },
-  NGN: { currency: "NGN", monthly: 25000, annual: 270000 },
-};
+// Stripe requires amounts in the currency's smallest unit (cents) - JPY has
+// no minor unit, the others do (x100).
+const ZERO_DECIMAL_CURRENCIES = new Set(["JPY"]);
 
-export function getPricePoint(currency: SupportedCurrency): PricePoint {
-  return PRICE_POINTS[currency] || PRICE_POINTS[BASE_CURRENCY];
-}
-
-export function getAmountForCycle(currency: SupportedCurrency, cycle: BillingCycle): number {
-  const point = getPricePoint(currency);
-  return cycle === "monthly" ? point.monthly : point.annual;
-}
-
-// Stripe requires amounts in the currency's smallest unit (cents, kobo,
-// etc.) - JPY has no minor unit, everything else here does (x100).
-const ZERO_DECIMAL_CURRENCIES: SupportedCurrency[] = ["JPY"];
-
-export function toStripeAmount(amount: number, currency: SupportedCurrency): number {
-  return ZERO_DECIMAL_CURRENCIES.includes(currency) ? amount : Math.round(amount * 100);
+export function toStripeAmount(amount: number, currency: string): number {
+  return ZERO_DECIMAL_CURRENCIES.has(currency.toUpperCase()) ? amount : Math.round(amount * 100);
 }
 
 export const PLAN_LABELS: Record<BillingCycle, string> = {

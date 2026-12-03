@@ -5,18 +5,19 @@ import { randomUUID } from "crypto";
 import { supabaseAdmin } from "../../../lib/supabaseAdmin";
 import { checkRateLimit } from "../../../lib/rateLimit";
 import { checkAccountSuspended } from "../../../lib/accountSuspension";
-import { getEffectiveSubscriptionStatus, type BillingCycle, type SubscriptionStatus } from "../../../lib/pricing";
+import { NEW_SALE_PRICE, getEffectiveSubscriptionStatus, getNewSaleAmount, type SubscriptionStatus } from "../../../lib/pricing";
 import {
-  PAYPAL_CURRENCY,
   PayPalApiError,
   PayPalUnavailableError,
+  checkNewSalePlan,
   createSubscription,
   getPayPalConfig,
   isPayPalCheckoutEnabled,
+  newSalePlan,
 } from "../../../lib/paypal";
 import { conflictingSubscription } from "../../../lib/paypalBilling";
 
-const VALID_CYCLES: BillingCycle[] = ["monthly", "annual"];
+const NEW_SALE_ONLY_MESSAGE = "ScoutAfrica Premium is now available as one plan: USD 54 per year, tax included.";
 
 // Starts a PayPal subscription and returns PayPal's approval URL for the
 // browser to redirect to - same contract as the Stripe route
@@ -43,18 +44,24 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "PayPal is not available." }, { status: 503 });
   }
 
+  // New subscriptions are only ever created on the USD 54/year plan. Until
+  // PAYPAL_PLAN_ID_ANNUAL_54 is configured there is nothing to sell through
+  // PayPal - never fall back to the legacy $16/$170 plans.
+  const plan = newSalePlan(config);
+  if (!plan) {
+    console.warn("PayPal checkout refused: PAYPAL_PLAN_ID_ANNUAL_54 (the new-sale plan) is not configured.");
+    return NextResponse.json({ error: "PayPal is not available." }, { status: 503 });
+  }
+
   try {
     const body = await request.json();
-    const cycle = body.cycle as BillingCycle;
-    const currency = body.currency ?? PAYPAL_CURRENCY;
+    const cycle: unknown = body?.cycle ?? NEW_SALE_PRICE.cycle;
+    const currency: unknown = body?.currency ?? NEW_SALE_PRICE.currency;
 
-    if (!VALID_CYCLES.includes(cycle)) {
-      return NextResponse.json({ error: "Invalid billing cycle" }, { status: 400 });
-    }
-    // PayPal plans carry exactly one currency each; ScoutAfrica's PayPal
-    // plans are USD, priced to match PRICE_POINTS.USD in lib/pricing.ts.
-    if (currency !== PAYPAL_CURRENCY) {
-      return NextResponse.json({ error: "PayPal is only available in USD." }, { status: 400 });
+    // Anything but the one new-sale plan (e.g. an old tab asking for monthly)
+    // is refused before sign-in or any PayPal call.
+    if (typeof cycle !== "string" || typeof currency !== "string" || getNewSaleAmount(currency, cycle) === null) {
+      return NextResponse.json({ error: NEW_SALE_ONLY_MESSAGE }, { status: 400 });
     }
 
     const cookieStore = await cookies();
@@ -129,10 +136,18 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    // The configured plan must really be the USD 54/year plan at PayPal
+    // (exists, ACTIVE, exact price - cached briefly). Otherwise PayPal is
+    // unavailable: no subscription is created, and no legacy plan is tried.
+    const planCheck = await checkNewSalePlan(config);
+    if (!planCheck.ok) {
+      return NextResponse.json({ error: "PayPal is not available." }, { status: 503 });
+    }
+
     const siteUrl = process.env.NEXT_PUBLIC_SITE_URL || request.nextUrl.origin;
 
     const subscription = await createSubscription(config, {
-      planId: config.planIds[cycle],
+      planId: plan.planId,
       userId: user.id,
       returnUrl: `${siteUrl}/payment/success?provider=paypal`,
       cancelUrl: `${siteUrl}/payment/cancelled`,

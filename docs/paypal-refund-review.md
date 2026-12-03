@@ -8,8 +8,15 @@ its own. Policy and rules: `app/lib/paypalRefunds.ts`.
 
 | Situation | Automatic result |
 |---|---|
-| Confirmed full refund or reversal | Premium revoked now, PayPal subscription cancelled |
+| Confirmed full refund of the latest payment | Premium revoked now (permanent revocation marker on the row), PayPal subscription cancelled |
+| Full refund of an older payment (a later one is paid) | Premium and subscription kept (`older_payment_refund_access_retained`) |
 | Partial refund | Premium and subscription kept |
+| Reversal (`PAYMENT.SALE.REVERSED`) | **Access not changed.** Recorded as `reversal_recorded` with a `review_reason` - check the dispute in PayPal |
+| Dispute opened, or under review | Premium kept, dispute recorded (`dispute_open_access_retained`) |
+| Dispute won (seller favour, cancelled by buyer, denied) | Premium kept (`dispute_won_access_retained`) |
+| Dispute lost (`RESOLVED_BUYER_FAVOUR`) | Premium revoked now (permanent marker), payment marked reversed, PayPal subscription cancelled (`dispute_lost_access_revoked`) |
+| Dispute resolved with an unclear outcome (payout by PayPal, accepted, none) | Access not changed; `needs_review` |
+| Older dispute event arriving after a newer one | Ignored (`stale_event_ignored`) |
 | Refund not yet confirmed by PayPal, or a PayPal/Supabase call failed or timed out | Recorded as `needs_review`; webhook answers 500 so PayPal redelivers |
 | Access revoked but PayPal has not confirmed the cancellation | Recorded with `paypal_cancellation = 'pending'`; webhook answers 500 so PayPal redelivers (each retry checks PayPal first, so no double cancel) |
 | Renewal charged on a subscription whose access was already revoked | Premium is **not** re-granted; the subscription is cancelled again and the payment is noted on the refund-event row for a **manual refund** |

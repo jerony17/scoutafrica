@@ -7,9 +7,18 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
+  PAST_DUE_FROM_STATUSES,
+  accessAfterInvoicePaid,
+  checkoutActivation,
+  eventCreatedIso,
+  invoicePaidAtIso,
   isCheckoutSessionPaid,
+  isStripeSubscriptionEnded,
   mapStripeSubscriptionStatus,
+  mustCancelAtStripe,
   shouldApplySubscriptionUpdate,
+  stripeAmountToMajor,
+  stripeCheckoutConflict,
 } from "../app/lib/stripeBilling.ts";
 
 // === Status mapping ===
@@ -131,7 +140,11 @@ test("checkout handler returns before any write when the session is not paid", (
 
 test("checkout handler still activates a paid session as premium with the Stripe ids", () => {
   const body = fnBody("handleCheckoutCompleted");
-  assert.match(body, /status: "premium"/);
+  // The status comes from checkoutActivation(), decided before the upsert.
+  const decision = body.indexOf("const activation = checkoutActivation(");
+  assert.ok(decision > 0 && decision < body.indexOf(".upsert("), "activation decision must come before the upsert");
+  assert.match(body.slice(decision, body.indexOf(".upsert(")), /if \(!activation\.activate\) \{[\s\S]*?return;\s*\}/);
+  assert.match(body, /status: activation\.activate,/);
   assert.match(body, /payment_provider: "stripe"/);
   assert.match(body, /stripe_subscription_id: subscriptionId/);
   assert.match(body, /\{ onConflict: "user_id" \}/);
@@ -178,7 +191,6 @@ function matches(filter, row, event) {
 
 for (const [name, expr] of [
   ["handleSubscriptionDeleted", "subscription.id"],
-  ["handleInvoicePaymentSucceeded", "subscriptionId"],
   ["handleInvoicePaymentFailed", "subscriptionId"],
 ]) {
   test(`${name}: an event from an older subscription cannot change the newer subscription`, () => {
@@ -194,8 +206,12 @@ test("invoice handlers take the subscription id from the invoice and stop when t
   for (const name of ["handleInvoicePaymentSucceeded", "handleInvoicePaymentFailed"]) {
     assert.match(fnBody(name), /const subscriptionId = invoiceSubscriptionId\(invoice\);\s*if \(!subscriptionId\) \{?[\s\S]*?return;/, name);
   }
-  // The PayPal-row check in payment_succeeded looks at the same subscription's row.
-  assert.match(fnBody("handleInvoicePaymentSucceeded"), /\.select\("id, currency, payment_provider"\)\s*\.eq\("stripe_subscription_id", subscriptionId\)/);
+  // payment_succeeded no longer writes rows itself: the database function
+  // (stripe_apply_renewal) finds the row by this invoice's own subscription
+  // id, so an older subscription's invoice can't change a newer row.
+  const body = fnBody("handleInvoicePaymentSucceeded");
+  assert.match(body, /applyInDatabase\("stripe_apply_renewal", \{[\s\S]*?p_stripe_subscription_id: subscriptionId,/);
+  assert.doesNotMatch(body, /\.from\("subscriptions"\)|\.from\("payment_history"\)/);
 });
 
 test("no Stripe webhook write matches rows by customer id any more", () => {
@@ -208,4 +224,206 @@ test("update handler only touches the row of this subscription, never a PayPal r
   const body = fnBody("handleSubscriptionUpdated");
   assert.match(body, /\.eq\("stripe_subscription_id", subscription\.id\)\s*\.or\(NOT_A_PAYPAL_ROW\)/);
   assert.match(body, /\.update\(\{[\s\S]*?\}\)\s*\.eq\("id", row\.id\);/);
+});
+
+// === Late or duplicate invoice.payment_succeeded ===
+
+test("a paid invoice never brings back a row already cancelled for this subscription", () => {
+  for (const [stripeStatus, cap] of [["active", false], ["active", true], ["trialing", false], ["canceled", false]]) {
+    assert.equal(accessAfterInvoicePaid("cancelled", stripeStatus, cap), null, `${stripeStatus}/${cap}`);
+  }
+});
+
+test("a paid invoice grants nothing once Stripe reports the subscription as ended or unpaid", () => {
+  for (const status of ["canceled", "unpaid", "incomplete_expired", "past_due", "incomplete", "paused", null]) {
+    for (const row of ["premium", "renewing", "past_due"]) {
+      assert.equal(accessAfterInvoicePaid(row, status, false), null, `${row} / ${status}`);
+    }
+  }
+});
+
+test("a paid invoice on a live subscription keeps or restores Premium, respecting cancel at period end", () => {
+  assert.equal(accessAfterInvoicePaid("premium", "active", false), "premium");
+  assert.equal(accessAfterInvoicePaid("past_due", "active", false), "premium"); // recovered after a failed attempt
+  assert.equal(accessAfterInvoicePaid("renewing", "active", true), "renewing"); // no longer flipped back to premium
+});
+
+// === Redelivered checkout.session.completed ===
+
+const SUB_A = "sub_A";
+const FUTURE = new Date(Date.now() + 10 * 86400000).toISOString();
+const PAST = new Date(Date.now() - 10 * 86400000).toISOString();
+
+test("checkout: a first purchase or a new purchase after a lapse activates Premium", () => {
+  assert.deepEqual(checkoutActivation(null, SUB_A, "active", false), { activate: "premium" });
+  for (const row of [
+    { status: "cancelled", stripe_subscription_id: "sub_OLD", payment_provider: "stripe", expires_at: FUTURE },
+    { status: "premium", stripe_subscription_id: "sub_OLD", payment_provider: "stripe", expires_at: PAST },
+    { status: "expired", stripe_subscription_id: null, payment_provider: "paypal", expires_at: PAST },
+    { status: "free", stripe_subscription_id: null, payment_provider: null, expires_at: null },
+  ]) {
+    assert.deepEqual(checkoutActivation(row, SUB_A, "active", false), { activate: "premium" }, JSON.stringify(row));
+  }
+});
+
+test("checkout: a redelivery after the subscription ended at Stripe activates nothing", () => {
+  for (const status of ["canceled", "unpaid", "incomplete_expired", "past_due", "incomplete"]) {
+    const result = checkoutActivation(null, SUB_A, status, false);
+    assert.equal(result.activate, null, status);
+    assert.equal(result.needsReview, false, status);
+  }
+});
+
+test("checkout: a redelivery never restores a row already cancelled for the same subscription", () => {
+  const row = { status: "cancelled", stripe_subscription_id: SUB_A, payment_provider: "stripe", expires_at: FUTURE };
+  const result = checkoutActivation(row, SUB_A, "active", false);
+  assert.equal(result.activate, null);
+  assert.equal(result.needsReview, false);
+});
+
+test("checkout: a redelivery for the same live subscription is applied again (idempotent)", () => {
+  const row = { status: "premium", stripe_subscription_id: SUB_A, payment_provider: "stripe", expires_at: FUTURE };
+  assert.deepEqual(checkoutActivation(row, SUB_A, "active", false), { activate: "premium" });
+  assert.deepEqual(checkoutActivation({ ...row, status: "renewing" }, SUB_A, "active", true), { activate: "renewing" });
+});
+
+test("checkout: a row live through another subscription is never overwritten, and is flagged for review", () => {
+  for (const row of [
+    { status: "premium", stripe_subscription_id: "sub_OTHER", payment_provider: "stripe", expires_at: FUTURE },
+    { status: "renewing", stripe_subscription_id: "sub_OTHER", payment_provider: "stripe", expires_at: null },
+    { status: "past_due", stripe_subscription_id: "sub_OTHER", payment_provider: "stripe", expires_at: PAST },
+    { status: "premium", stripe_subscription_id: null, payment_provider: "paypal", expires_at: FUTURE },
+  ]) {
+    const result = checkoutActivation(row, SUB_A, "active", false);
+    assert.equal(result.activate, null, JSON.stringify(row));
+    assert.equal(result.needsReview, true, JSON.stringify(row));
+  }
+});
+
+// === invoice.payment_failed ===
+
+test("payment failed moves only live rows to past_due, never a cancelled one", () => {
+  assert.deepEqual([...PAST_DUE_FROM_STATUSES], ["premium", "renewing"]);
+  for (const status of ["cancelled", "expired", "free", "pending"]) {
+    assert.equal(PAST_DUE_FROM_STATUSES.includes(status), false, status);
+  }
+});
+
+// Replays row status through the webhook rules for mixed event sequences.
+function replayAll(start, events) {
+  let status = start;
+  for (const e of events) {
+    if (e.type === "deleted") status = "cancelled";
+    else if (e.type === "failed") status = PAST_DUE_FROM_STATUSES.includes(status) ? "past_due" : status;
+    else if (e.type === "paid") status = accessAfterInvoicePaid(status, e.stripe, false) ?? status;
+    else if (e.type === "updated") {
+      const next = mapStripeSubscriptionStatus(e.stripe, false);
+      if (next && shouldApplySubscriptionUpdate(status, next)) status = next;
+    }
+  }
+  return status;
+}
+
+test("no late event sequence after deletion restores Premium", () => {
+  const sequences = [
+    [{ type: "deleted" }, { type: "paid", stripe: "active" }],
+    [{ type: "deleted" }, { type: "failed" }, { type: "updated", stripe: "active" }],
+    [{ type: "deleted" }, { type: "failed" }, { type: "paid", stripe: "active" }],
+    [{ type: "deleted" }, { type: "paid", stripe: "active" }, { type: "paid", stripe: "active" }],
+  ];
+  for (const seq of sequences) assert.equal(replayAll("premium", seq), "cancelled", JSON.stringify(seq));
+});
+
+test("the normal failed-then-recovered renewal still works", () => {
+  assert.equal(replayAll("premium", [{ type: "failed" }, { type: "paid", stripe: "active" }]), "premium");
+  assert.equal(replayAll("premium", [{ type: "failed" }, { type: "updated", stripe: "active" }]), "premium");
+});
+
+// === Second Stripe subscription ===
+
+test("checkout conflicts: live Stripe, retrying Stripe and live PayPal rows are blocked", () => {
+  const stripeRow = { payment_provider: "stripe", stripe_subscription_id: "sub_1" };
+  assert.equal(stripeCheckoutConflict({ ...stripeRow, status: "premium", expires_at: FUTURE }), "active_stripe");
+  assert.equal(stripeCheckoutConflict({ ...stripeRow, status: "renewing", expires_at: FUTURE }), "active_stripe");
+  assert.equal(stripeCheckoutConflict({ ...stripeRow, status: "premium", expires_at: null }), "active_stripe");
+  assert.equal(stripeCheckoutConflict({ ...stripeRow, status: "past_due", expires_at: PAST }), "unpaid_stripe_renewal");
+  // A Paystack-recorded row that carries a Stripe subscription id is a Stripe subscription too.
+  assert.equal(stripeCheckoutConflict({ payment_provider: "paystack", stripe_subscription_id: "sub_1", status: "premium", expires_at: FUTURE }), "active_stripe");
+  assert.equal(stripeCheckoutConflict({ payment_provider: "paypal", stripe_subscription_id: null, status: "premium", expires_at: FUTURE }), "active_paypal");
+});
+
+test("checkout conflicts: no row, lapsed, cancelled or provider-less rows may subscribe", () => {
+  const stripeRow = { payment_provider: "stripe", stripe_subscription_id: "sub_1" };
+  assert.equal(stripeCheckoutConflict(null), null);
+  assert.equal(stripeCheckoutConflict({ ...stripeRow, status: "cancelled", expires_at: FUTURE }), null);
+  assert.equal(stripeCheckoutConflict({ ...stripeRow, status: "premium", expires_at: PAST }), null);
+  assert.equal(stripeCheckoutConflict({ ...stripeRow, status: "renewing", expires_at: PAST }), null);
+  assert.equal(stripeCheckoutConflict({ ...stripeRow, status: "expired", expires_at: PAST }), null);
+  assert.equal(stripeCheckoutConflict({ payment_provider: "paypal", status: "past_due", expires_at: PAST }), null);
+  assert.equal(stripeCheckoutConflict({ payment_provider: null, stripe_subscription_id: null, status: "premium", expires_at: FUTURE }), null);
+});
+
+// === Payment history amounts and dates ===
+
+test("Stripe amounts convert from minor units by the invoice's own currency", () => {
+  assert.equal(stripeAmountToMajor(2000, "usd"), 20);
+  assert.equal(stripeAmountToMajor(5400, "USD"), 54);
+  assert.equal(stripeAmountToMajor(2500000, "ngn"), 25000);
+  assert.equal(stripeAmountToMajor(1350, "gbp"), 13.5);
+  assert.equal(stripeAmountToMajor(2500, "jpy"), 2500);
+  assert.equal(stripeAmountToMajor(2500, "JPY"), 2500);
+  assert.equal(stripeAmountToMajor(0, "usd"), 0);
+});
+
+test("payment date is when Stripe says the invoice was paid, with a fallback", () => {
+  const fallback = new Date("2026-12-02T00:00:00.000Z");
+  assert.equal(invoicePaidAtIso(1764547200, fallback), "2025-12-01T00:00:00.000Z");
+  for (const missing of [null, undefined, 0]) {
+    assert.equal(invoicePaidAtIso(missing, fallback), fallback.toISOString(), String(missing));
+  }
+});
+
+test("payment_failed only updates live rows, and the update write refuses cancelled rows", () => {
+  assert.match(fnBody("handleInvoicePaymentFailed"), /\.or\(NOT_A_PAYPAL_ROW\)\s*\.in\("status", \[\.\.\.PAST_DUE_FROM_STATUSES\]\);/);
+  assert.match(fnBody("handleSubscriptionUpdated"), /if \(status !== "cancelled"\) update = update\.neq\("status", "cancelled"\);/);
+});
+
+// === Step 4: revocation follow-up ===
+
+test("the Stripe subscription is cancelled after any revoked outcome, including a redelivery of one", () => {
+  for (const outcome of ["refund_full_access_revoked", "dispute_lost_access_revoked", "already_revoked", "revoked_not_restored"]) {
+    assert.equal(mustCancelAtStripe({ outcome }), true, outcome);
+    assert.equal(mustCancelAtStripe({ outcome: "duplicate_event", previous_outcome: outcome }), true, `redelivered ${outcome}`);
+  }
+  for (const outcome of [
+    "access_granted", "payment_recorded_access_unchanged", "cancelled_not_restored", "invoice_refunded_not_restored",
+    "not_linked", "provider_mismatch", "refund_partial_access_retained", "refund_older_invoice_access_retained",
+    "dispute_open_access_retained", "dispute_won_access_retained", "dispute_closed_access_retained",
+    "stale_event_ignored", "needs_review",
+  ]) {
+    assert.equal(mustCancelAtStripe({ outcome }), false, outcome);
+    assert.equal(mustCancelAtStripe({ outcome: "duplicate_event", previous_outcome: outcome }), false, `redelivered ${outcome}`);
+  }
+  assert.equal(mustCancelAtStripe({ outcome: "duplicate_event" }), false);
+  assert.equal(mustCancelAtStripe(null), false);
+});
+
+test("only an ended Stripe subscription needs no cancellation", () => {
+  for (const s of ["canceled", "incomplete_expired"]) assert.equal(isStripeSubscriptionEnded(s), true, s);
+  for (const s of ["active", "trialing", "past_due", "unpaid", "incomplete", "paused", null, undefined]) {
+    assert.equal(isStripeSubscriptionEnded(s), false, String(s));
+  }
+});
+
+test("Stripe event time converts from unix seconds", () => {
+  assert.equal(eventCreatedIso(1764633600), "2025-12-02T00:00:00.000Z");
+});
+
+test("every outcome the database can return is one the route knows", () => {
+  const migration = readFileSync("supabase/migrations/058_stripe_payment_safety.sql", "utf8");
+  const listed = migration.match(/stripe_webhook_events_outcome_check CHECK \(outcome IN \(([\s\S]*?)\)\)/)[1];
+  const outcomes = [...listed.matchAll(/'([a-z_]+)'/g)].map((m) => m[1]);
+  assert.ok(outcomes.length >= 17);
+  const revoked = outcomes.filter((o) => mustCancelAtStripe({ outcome: o }));
+  assert.deepEqual(revoked.sort(), ["already_revoked", "dispute_lost_access_revoked", "refund_full_access_revoked", "revoked_not_restored"]);
 });

@@ -3,20 +3,11 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { supabase } from "../lib/supabase";
-import { detectCurrency } from "../lib/currency";
-import {
-  PRICE_POINTS,
-  type BillingCycle,
-  type SupportedCurrency,
-} from "../lib/pricing";
+import { NEW_SALE_PRICE } from "../lib/pricing";
 
-const CURRENCY_OPTIONS: { value: SupportedCurrency; label: string }[] = [
-  { value: "JPY", label: "🇯🇵 JPY" },
-  { value: "NGN", label: "🇳🇬 NGN" },
-  { value: "USD", label: "🇺🇸 USD" },
-  { value: "GBP", label: "🇬🇧 GBP" },
-  { value: "EUR", label: "🇪🇺 EUR" },
-];
+// New customers are offered exactly one plan: USD 54 per year, tax included
+// (lib/pricing.ts NEW_SALE_PRICE). No billing-cycle toggle, no currency
+// choice - the checkout routes accept nothing else.
 
 // Every payment method below routes through ONE provider endpoint -
 // card/Apple Pay/Google Pay all go through Stripe Checkout (which
@@ -27,42 +18,43 @@ const CURRENCY_OPTIONS: { value: SupportedCurrency; label: string }[] = [
 type PaymentProvider = "stripe" | "paypal";
 
 // PayPal is behind a build-time flag and off unless
-// NEXT_PUBLIC_PAYPAL_ENABLED is exactly "true". The server decides Sandbox
-// vs Live (PAYPAL_ENV, app/lib/paypal.ts) and enforces its own
-// PAYPAL_CHECKOUT_ENABLED flag.
+// NEXT_PUBLIC_PAYPAL_ENABLED is exactly "true". Even then the button only
+// appears once the server confirms PayPal can sell the new plan
+// (/api/paypal/checkout-status: PayPal configured, PAYPAL_CHECKOUT_ENABLED,
+// and the USD 54 plan id set). The server decides Sandbox vs Live.
 const PAYPAL_ENABLED = process.env.NEXT_PUBLIC_PAYPAL_ENABLED === "true";
 
-// PayPal plans carry exactly one currency each, and ScoutAfrica's are USD
-// (PAYPAL_CURRENCY in app/lib/paypal.ts - server-only, so not importable
-// here). PayPal is offered in every display currency, always charged and
-// labelled in USD.
-const PAYPAL_CURRENCY: SupportedCurrency = "USD";
+// Card / Apple Pay / Google Pay (Stripe) are behind the same kind of
+// build-time flag: hidden unless NEXT_PUBLIC_STRIPE_ENABLED is exactly
+// "true", so they stay off until the Stripe Live account and its USD 54
+// price are set up. The server refuses card checkout on its own anyway
+// (STRIPE_PRICE_ID_ANNUAL_54 missing or wrong -> 503); this only keeps
+// customers from being offered buttons that can't work.
+const STRIPE_ENABLED = process.env.NEXT_PUBLIC_STRIPE_ENABLED === "true";
 
-const PAYMENT_METHODS: { id: string; label: string; provider: PaymentProvider }[] = [
+const STRIPE_METHODS: { id: string; label: string; provider: PaymentProvider }[] = [
   { id: "card", label: "💳 Visa / Mastercard / American Express", provider: "stripe" },
   { id: "apple_pay", label: "🍎 Apple Pay", provider: "stripe" },
   { id: "google_pay", label: "🤖 Google Pay", provider: "stripe" },
-  ...(PAYPAL_ENABLED ? [{ id: "paypal", label: "🅿️ PayPal", provider: "paypal" as const }] : []),
 ];
+const PAYPAL_METHOD = { id: "paypal", label: "🅿️ PayPal", provider: "paypal" as const };
 
 const CHECKOUT_ENDPOINTS: Record<PaymentProvider, string> = {
   stripe: "/api/stripe/create-checkout-session",
   paypal: "/api/paypal/create-subscription",
 };
 
-function formatPrice(amount: number, currency: SupportedCurrency) {
-  try {
-    return new Intl.NumberFormat(undefined, { style: "currency", currency }).format(amount);
-  } catch {
-    return `${amount} ${currency}`;
-  }
-}
+const PRICE_LABEL = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: NEW_SALE_PRICE.currency,
+  maximumFractionDigits: 0,
+}).format(NEW_SALE_PRICE.amount);
 
 export default function UpgradePage() {
   const router = useRouter();
   const [checkingAccess, setCheckingAccess] = useState(true);
-  const [cycle, setCycle] = useState<BillingCycle>("monthly");
-  const [currency, setCurrency] = useState<SupportedCurrency>("JPY");
+  const [paypalAvailable, setPaypalAvailable] = useState(false);
+  const [paypalChecking, setPaypalChecking] = useState(PAYPAL_ENABLED);
   const [processing, setProcessing] = useState<string | null>(null);
 
   useEffect(() => {
@@ -76,8 +68,19 @@ export default function UpgradePage() {
         return;
       }
 
-      setCurrency(detectCurrency());
       setCheckingAccess(false);
+
+      if (PAYPAL_ENABLED) {
+        try {
+          const response = await fetch("/api/paypal/checkout-status", { cache: "no-store" });
+          const data = await response.json();
+          setPaypalAvailable(response.ok && data.available === true);
+        } catch {
+          setPaypalAvailable(false);
+        } finally {
+          setPaypalChecking(false);
+        }
+      }
     }
 
     init();
@@ -92,7 +95,7 @@ export default function UpgradePage() {
       const response = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cycle, currency: provider === "paypal" ? PAYPAL_CURRENCY : currency }),
+        body: JSON.stringify({ cycle: NEW_SALE_PRICE.cycle, currency: NEW_SALE_PRICE.currency }),
       });
 
       const data = await response.json();
@@ -116,11 +119,12 @@ export default function UpgradePage() {
     );
   }
 
-  const price = PRICE_POINTS[currency];
-  const paypalPrice = PRICE_POINTS[PAYPAL_CURRENCY];
+  const paymentMethods = [...(STRIPE_ENABLED ? STRIPE_METHODS : []), ...(paypalAvailable ? [PAYPAL_METHOD] : [])];
 
   return (
-    <main className="min-h-screen bg-gray-50 p-4 sm:p-8">
+    // pt-16 on mobile keeps the heading below the global NotificationBell
+    // (fixed top-4 right-4); from sm up the content column clears it anyway.
+    <main className="min-h-screen bg-gray-50 px-4 pb-4 pt-16 sm:p-8">
       <div className="max-w-2xl mx-auto animate-fade-in">
         <div className="text-center mb-8">
           <p className="text-green-700 text-xs font-semibold tracking-[0.2em] uppercase mb-2">
@@ -132,86 +136,37 @@ export default function UpgradePage() {
           </p>
         </div>
 
-        {/* Billing cycle */}
-        <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-2 flex gap-2 mb-6">
-          <button
-            onClick={() => setCycle("monthly")}
-            className={`flex-1 py-3 rounded-xl font-semibold text-sm transition-all duration-200 ${
-              cycle === "monthly" ? "bg-green-600 text-white shadow-md" : "text-gray-600 hover:bg-gray-50"
-            }`}
-          >
-            Monthly
-            <span className="block text-xs font-normal mt-0.5 opacity-80">
-              {formatPrice(price.monthly, currency)}/mo
-            </span>
-          </button>
-          <button
-            onClick={() => setCycle("annual")}
-            className={`flex-1 py-3 rounded-xl font-semibold text-sm transition-all duration-200 ${
-              cycle === "annual" ? "bg-green-600 text-white shadow-md" : "text-gray-600 hover:bg-gray-50"
-            }`}
-          >
-            Annual
-            <span className="block text-xs font-normal mt-0.5 opacity-80">
-              {formatPrice(price.annual, currency)}/yr
-            </span>
-          </button>
-        </div>
-
-        {/* Currency */}
-        <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-4 mb-6">
-          <label className="block text-xs font-semibold text-gray-500 uppercase tracking-wide mb-2">
-            Display Currency
-          </label>
-          <div className="flex flex-wrap gap-2">
-            {CURRENCY_OPTIONS.map((option) => (
-              <button
-                key={option.value}
-                onClick={() => setCurrency(option.value)}
-                className={`px-3 py-1.5 rounded-lg text-sm font-medium transition-all duration-200 ${
-                  currency === option.value
-                    ? "bg-green-600 text-white"
-                    : "bg-gray-100 text-gray-600 hover:bg-gray-200"
-                }`}
-              >
-                {option.label}
-              </button>
-            ))}
-          </div>
-          <p className="text-xs text-gray-400 mt-2">
-            Detected automatically from your browser - change it anytime.
+        {/* The one plan */}
+        <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6 mb-6 text-center">
+          <p className="text-sm font-semibold text-gray-500 uppercase tracking-wide">Premium Annual</p>
+          <p className="mt-2">
+            <span className="text-4xl font-bold text-gray-900">{PRICE_LABEL}</span>
+            <span className="text-gray-500"> / year</span>
           </p>
+          <p className="text-sm text-gray-600 mt-2">Tax included. Billed once a year in USD.</p>
+          <p className="text-xs text-gray-400 mt-1">Renews every year until you cancel. Cancel anytime from your membership page.</p>
         </div>
 
         {/* Payment methods */}
         <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6">
           <h2 className="font-bold text-lg mb-1">Choose Payment Method</h2>
-          <p className="text-gray-500 text-sm mb-4">
-            {formatPrice(cycle === "monthly" ? price.monthly : price.annual, currency)}
-            {cycle === "monthly" ? " / month" : " / year"}
-          </p>
+          <p className="text-gray-500 text-sm mb-4">{PRICE_LABEL} / year, tax included</p>
+
+          {paymentMethods.length === 0 && (
+            <p className="text-sm text-gray-600">
+              {paypalChecking ? "Loading payment options..." : "Online payment is temporarily unavailable. Please check back soon."}
+            </p>
+          )}
 
           <div className="space-y-2">
-            {PAYMENT_METHODS.map((method) => (
+            {paymentMethods.map((method) => (
               <button
                 key={method.id}
                 onClick={() => handlePaymentMethodSelect(method.id, method.provider)}
                 disabled={processing !== null}
                 className="w-full flex items-center justify-between bg-gray-50 hover:bg-gray-100 border border-gray-200 rounded-xl px-4 py-3.5 text-left font-medium text-gray-800 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-sm disabled:opacity-50 disabled:hover:translate-y-0"
               >
-                <span>
-                  {method.label}
-                  {/* The price shown above is in the display currency; say
-                      plainly what PayPal will actually charge when it differs. */}
-                  {method.provider === "paypal" && currency !== PAYPAL_CURRENCY && (
-                    <span className="block text-xs font-normal text-gray-500 mt-0.5">
-                      Billed in USD:{" "}
-                      {cycle === "monthly"
-                        ? `${formatPrice(paypalPrice.monthly, PAYPAL_CURRENCY)} / month`
-                        : `${formatPrice(paypalPrice.annual, PAYPAL_CURRENCY)} / year`}
-                    </span>
-                  )}
-                </span>
+                <span>{method.label}</span>
                 <span className="text-gray-400">
                   {processing === method.id ? "Redirecting..." : "→"}
                 </span>
