@@ -10,16 +10,15 @@ import type { Player } from "../../lib/types";
 import { FiArrowLeft, FiSearch, FiX, FiCheckCircle, FiAlertCircle } from "react-icons/fi";
 
 // Admin control panel for the homepage's Hero Spotlight card and the 4
-// Featured Player Profile cards - both previously hardcoded demo data
-// (app/lib/featuredPlayers.ts), now backed by public.featured_player_slots
+// Featured Player Profile cards, backed by public.featured_player_slots
 // (045_featured_player_slots.sql), a fixed 5-row table this page only ever
 // UPDATEs (never inserts/deletes rows - the 5 slots are permanent).
 //
-// Each slot independently falls back to its own demo player on the
-// homepage whenever it's inactive or empty here - see
-// app/lib/featuredPlayers.ts for that logic. This page only needs to
-// read/write player_id and active per slot; it never needs to know about
-// or reproduce that fallback data itself.
+// The homepage shows a slot only when it is active, holds a player, and
+// that player's profile belongs to a registered account (see
+// app/lib/featuredPlayerSelection.ts); otherwise the slot is simply hidden -
+// there are no demo or stand-in players. This page reads/writes player_id
+// and active per slot, and flags a chosen profile that has no account.
 
 const SLOT_KEYS = ["hero_spotlight", "featured_1", "featured_2", "featured_3", "featured_4"] as const;
 type SlotKey = (typeof SLOT_KEYS)[number];
@@ -247,8 +246,8 @@ export default function AdminFeaturedPlayersPage() {
         <h1 className="text-2xl sm:text-3xl font-bold text-gray-900">Featured Players</h1>
         <p className="text-gray-500 mt-1 mb-6">
           Choose which players appear in the homepage&apos;s Hero Spotlight card and the 4 Featured Player Profile
-          cards. A slot that&apos;s empty or turned off shows its own placeholder player on the homepage instead -
-          it never breaks the layout.
+          cards. Only genuine profiles that belong to a registered account are shown. A slot that&apos;s empty,
+          turned off, or holds a profile without an account is hidden on the homepage - it never breaks the layout.
         </p>
 
         {saveError && (
@@ -300,6 +299,11 @@ export default function AdminFeaturedPlayersPage() {
                         <p className="text-xs text-gray-500 truncate">
                           {slot.player.position ?? "—"} · {slot.player.nationality ?? "—"}
                         </p>
+                        {!slot.player.user_id && (
+                          <p className="text-xs text-amber-700">
+                            Not shown on the homepage: this profile has no registered account.
+                          </p>
+                        )}
                       </div>
                       <div className="ml-auto flex gap-2 shrink-0">
                         <button
@@ -321,7 +325,7 @@ export default function AdminFeaturedPlayersPage() {
                   ) : (
                     <>
                       <p className="text-sm text-gray-400 italic">
-                        Empty - homepage is showing this slot&apos;s placeholder player.
+                        Empty - this slot is hidden on the homepage.
                       </p>
                       <button
                         onClick={() => openPicker(slot.slot_key)}

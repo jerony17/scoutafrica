@@ -113,9 +113,9 @@ function MiraiSponsor({ compact = false }: { compact?: boolean }) {
 // back up a step from the previous pass rather than shrunk further, per
 // explicit instruction not to sacrifice readability for compactness.
 function HeroSpotlightCard({ player }: { player: HeroSpotlightPlayer }) {
-  // Whole card is clickable, not just a piece of it - real players route
-  // to their public profile, demo/fallback entries (slug null) fall back
-  // to /find-players, same convention as the Featured Player cards.
+  // Whole card is clickable, not just a piece of it - it routes to the
+  // player's public profile (a profile without a slug falls back to
+  // /find-players), same convention as the Featured Player cards.
   const profileHref = player.slug ? `/player-profile/${player.slug}` : "/find-players";
 
   return (
@@ -183,7 +183,9 @@ function HeroSpotlightCard({ player }: { player: HeroSpotlightPlayer }) {
   );
 }
 
-export default function HeroSection({ spotlightPlayer }: { spotlightPlayer: HeroSpotlightPlayer }) {
+// spotlightPlayer is null when the admin's spotlight slot holds no genuine
+// player (lib/featuredPlayers.ts): the card is then not shown at all.
+export default function HeroSection({ spotlightPlayer }: { spotlightPlayer: HeroSpotlightPlayer | null }) {
   return (
     <section className="relative overflow-hidden px-4 sm:px-8 py-6 lg:py-7">
       <Image src={STADIUM_BACKGROUND} alt="" fill priority className="object-cover" />
@@ -311,8 +313,10 @@ export default function HeroSection({ spotlightPlayer }: { spotlightPlayer: Hero
               what keeps the footballer clear of the headline and the
               ball clear of the sponsor text at the tightest
               breakpoint (1024px). */}
+          {/* The column stays even without a spotlight player, so the
+              hero's layout doesn't shift; only the card is left out. */}
           <div className="hidden lg:block relative z-10 w-[260px] shrink-0 lg:-mr-6">
-            <HeroSpotlightCard player={spotlightPlayer} />
+            {spotlightPlayer && <HeroSpotlightCard player={spotlightPlayer} />}
           </div>
         </div>
 

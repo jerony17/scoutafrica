@@ -1,22 +1,21 @@
 import { supabase } from "./supabase";
 import { PLAYER_PUBLIC_COLUMNS } from "./playerColumns";
 import type { Player } from "./types";
+import { genuineSlotsInOrder, isGenuineSlot } from "./featuredPlayerSelection";
 
 // Data layer for the homepage's Hero Spotlight player and the 4 Featured
 // Player Profile slots - backed by public.featured_player_slots
 // (045_featured_player_slots.sql), a fixed 5-row table an admin manages
 // at /admin/featured-players. Every component that consumes
 // getHeroSpotlightPlayer()/getFeaturedPlayers() is written against the
-// types below and never hard-codes a player itself, so none of them
-// needed to change when this switched from demo data to a real query.
+// types below and never hard-codes a player itself.
 //
-// FALLBACK RULE: each slot falls back to its OWN demo player (defined
-// below) whenever that slot is inactive, empty (player_id NULL), or its
-// joined player row is missing - never a blanket "all-or-nothing"
-// fallback. This is what lets an admin fill in one or two slots while
-// the rest keep showing today's approved-design demo players, and it's
-// also what keeps the homepage's appearance completely unchanged before
-// any admin ever touches the new table (all 5 slots start empty).
+// GENUINE PLAYERS ONLY: a slot is shown only when it is switched on, has a
+// player profile, and that profile belongs to a registered account
+// (lib/featuredPlayerSelection.ts). Otherwise the slot is simply not shown -
+// there are no demo or stand-in players. With no genuine spotlight player
+// the hero shows no spotlight card; with no genuine featured players the
+// homepage hides the Featured Players section.
 
 export interface HeroSpotlightPlayer {
   id: string;
@@ -32,10 +31,8 @@ export interface HeroSpotlightPlayer {
   appearances: number | null;
   goals: number | null;
   assists: number | null;
-  // Added for clickability: real players route to their public profile,
-  // demo/fallback entries stay null so the card falls back to
-  // /find-players instead of a fabricated URL, matching how
-  // FeaturedPlayerSlot.player.slug already works below.
+  // The player's public profile; null only if the profile has no slug, in
+  // which case the card links to /find-players instead.
   slug: string | null;
 }
 
@@ -59,10 +56,8 @@ export interface FeaturedPlayerSlot {
     age: number | null;
     country: string;
     countryFlag: string;
-    // Real players have a slug (see app/player-profile/[slug]); demo
-    // fallback entries below deliberately leave this null so
-    // FeaturedPlayers.tsx knows to link to /find-players instead of a
-    // fabricated profile URL that would 404.
+    // The player's public profile (app/player-profile/[slug]); null only if
+    // the profile has no slug, in which case the card links to /find-players.
     slug: string | null;
   };
 }
@@ -72,7 +67,7 @@ export interface FeaturedPlayerSlot {
 // typed by the player at signup (no dropdown, no ISO code - confirmed in
 // app/register-player/page.tsx), so there is no authoritative source for
 // a flag emoji. This is a best-effort, case-insensitive lookup covering
-// the countries this app's own demo data and copy already reference,
+// the countries this app's own copy already references,
 // easily extended. An unmatched name renders with no flag rather than a
 // wrong one.
 const COUNTRY_FLAGS: Record<string, string> = {
@@ -160,9 +155,7 @@ function playerToHeroSpotlight(id: string, player: Player): HeroSpotlightPlayer 
     // public.player's bigint id, so there is no clean join available -
     // and the spotlight card's video area is itself just a static
     // play-button placeholder today (no real player component wired up
-    // to actually play anything), so leaving this null changes nothing
-    // observable versus the previous demo data, which was also always
-    // null here.
+    // to actually play anything), so this stays null.
     highlightVideoUrl: null,
     appearances: player.matches,
     goals: player.goals,
@@ -170,67 +163,6 @@ function playerToHeroSpotlight(id: string, player: Player): HeroSpotlightPlayer 
     slug: player.slug,
   };
 }
-
-// Fallback/demo data - one fixed demo entry per slot, so a slot that is
-// inactive, empty, or whose player is gone falls back to exactly the
-// same player it always has, independent of every other slot. slug is
-// null on all of these so profile links safely fall back to
-// /find-players instead of a fabricated 404 URL.
-const DEMO_HERO_SPOTLIGHT: HeroSpotlightPlayer = {
-  id: "demo-hero-spotlight",
-  name: "Daniel Okafor",
-  photoUrl: null,
-  country: "Nigeria",
-  countryFlag: "🇳🇬",
-  position: "Forward",
-  age: 19,
-  heightCm: 178,
-  verified: true,
-  highlightVideoUrl: null,
-  appearances: 12,
-  goals: 8,
-  assists: 4,
-  slug: null,
-};
-
-const DEMO_FEATURED_PLAYERS: Record<string, FeaturedPlayerSlot> = {
-  featured_1: {
-    id: "demo-1",
-    displayOrder: 1,
-    active: true,
-    startDate: null,
-    endDate: null,
-    premiumEligible: false,
-    player: { id: "demo-1", name: "Daniel Okafor", photoUrl: null, position: "Forward", age: 19, country: "Nigeria", countryFlag: "🇳🇬", slug: null },
-  },
-  featured_2: {
-    id: "demo-2",
-    displayOrder: 2,
-    active: true,
-    startDate: null,
-    endDate: null,
-    premiumEligible: false,
-    player: { id: "demo-2", name: "Kwame Asante", photoUrl: null, position: "Midfielder", age: 20, country: "Ghana", countryFlag: "🇬🇭", slug: null },
-  },
-  featured_3: {
-    id: "demo-3",
-    displayOrder: 3,
-    active: true,
-    startDate: null,
-    endDate: null,
-    premiumEligible: false,
-    player: { id: "demo-3", name: "Yao Kouassi", photoUrl: null, position: "Defender", age: 21, country: "Côte d'Ivoire", countryFlag: "🇨🇮", slug: null },
-  },
-  featured_4: {
-    id: "demo-4",
-    displayOrder: 4,
-    active: true,
-    startDate: null,
-    endDate: null,
-    premiumEligible: false,
-    player: { id: "demo-4", name: "Moussa Diop", photoUrl: null, position: "Winger", age: 18, country: "Senegal", countryFlag: "🇸🇳", slug: null },
-  },
-};
 
 const FEATURED_SLOT_KEYS = ["featured_1", "featured_2", "featured_3", "featured_4"] as const;
 
@@ -240,7 +172,9 @@ type SlotRow = {
   player: Player | null;
 };
 
-export async function getHeroSpotlightPlayer(): Promise<HeroSpotlightPlayer> {
+// The hero's spotlight player, or null when the slot has no genuine player
+// (the hero then shows no spotlight card).
+export async function getHeroSpotlightPlayer(): Promise<HeroSpotlightPlayer | null> {
   const { data } = await supabase
     .from("featured_player_slots")
     .select(`slot_key, active, player:player_id(${PLAYER_PUBLIC_COLUMNS})`)
@@ -248,10 +182,12 @@ export async function getHeroSpotlightPlayer(): Promise<HeroSpotlightPlayer> {
     .eq("active", true)
     .maybeSingle<SlotRow>();
 
-  if (!data?.player) return DEMO_HERO_SPOTLIGHT;
+  if (!isGenuineSlot(data)) return null;
   return playerToHeroSpotlight(`slot-hero_spotlight-${data.player.id}`, data.player);
 }
 
+// Only the featured slots holding a genuine player, in slot order (possibly
+// none - the homepage then hides the section).
 export async function getFeaturedPlayers(): Promise<FeaturedPlayerSlot[]> {
   const { data } = await supabase
     .from("featured_player_slots")
@@ -260,20 +196,13 @@ export async function getFeaturedPlayers(): Promise<FeaturedPlayerSlot[]> {
     .eq("active", true)
     .returns<SlotRow[]>();
 
-  const bySlotKey = new Map((data ?? []).map((row) => [row.slot_key, row]));
-
-  return FEATURED_SLOT_KEYS.map((slotKey, index) => {
-    const row = bySlotKey.get(slotKey);
-    if (!row?.player) return DEMO_FEATURED_PLAYERS[slotKey];
-
-    return {
-      id: `slot-${slotKey}-${row.player.id}`,
-      displayOrder: index + 1,
-      active: true,
-      startDate: null,
-      endDate: null,
-      premiumEligible: false,
-      player: playerToFeaturedEntry(row.player),
-    };
-  });
+  return genuineSlotsInOrder(data, FEATURED_SLOT_KEYS).map(({ slotKey, displayOrder, player }) => ({
+    id: `slot-${slotKey}-${player.id}`,
+    displayOrder,
+    active: true,
+    startDate: null,
+    endDate: null,
+    premiumEligible: false,
+    player: playerToFeaturedEntry(player),
+  }));
 }

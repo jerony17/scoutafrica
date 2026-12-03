@@ -5,18 +5,19 @@ import Image from "next/image";
 import type { FeaturedPlayerSlot } from "../../lib/featuredPlayers";
 import { useLanguage } from "../../lib/i18n";
 
-// Fully data-driven: the 4 slots come from app/lib/featuredPlayers.ts
-// (currently clearly-marked fallback/demo data - see that file's header
-// for the plan to back this with a real "Admin -> Featured Players" table
-// and page). Nothing about a specific player is hard-coded here.
+// Fully data-driven: the slots come from app/lib/featuredPlayers.ts, which
+// returns only genuine, account-owned profiles chosen at Admin -> Featured
+// Players - never demo or stand-in players. Nothing about a specific player
+// is hard-coded here. Fewer than 4 genuine players means fewer cards; none
+// means the whole section is hidden.
 //
-// slug is null for the fallback demo entries, so "View Profile" points at
-// /find-players (a real, working page) instead of a fabricated
-// /player-profile/<slug> URL that would 404. Once real players are wired
-// through, a non-null slug will route to their actual profile.
+// "View Profile" routes to the player's public profile; a profile without
+// a slug falls back to /find-players (a real, working page).
 export default function FeaturedPlayers({ players }: { players: FeaturedPlayerSlot[] }) {
   const { t } = useLanguage();
   const visible = players.filter((slot) => slot.active);
+
+  if (visible.length === 0) return null;
 
   return (
     <section className="bg-gray-50 py-14">
@@ -55,9 +56,8 @@ export default function FeaturedPlayers({ players }: { players: FeaturedPlayerSl
             // image/svg+xml but dangerouslyAllowSVG is disabled",
             // rendering as broken/blank cards). `unoptimized` is Next's
             // own documented escape hatch for exactly this case - applied
-            // only to the placeholder fallback path, so a real photoUrl
-            // (once real featured players are wired in) still gets full
-            // optimization.
+            // only to the placeholder image used when a genuine player has
+            // no photo yet, so a real photoUrl still gets full optimization.
             const isPlaceholderPhoto = !player.photoUrl;
             const photoSrc = player.photoUrl ?? `https://placehold.co/400x400/e5e7eb/9ca3af?text=${encodeURIComponent(player.name)}`;
 

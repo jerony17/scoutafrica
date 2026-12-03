@@ -19,10 +19,9 @@ export const revalidate = 300;
 
 export default async function Home() {
   // Every stat below is a real, live Supabase query - none of these are
-  // placeholder numbers. Only the Hero Spotlight player and the 4
-  // Featured Player slots use fallback/demo data for now, via
-  // app/lib/featuredPlayers.ts, per that file's own documented plan for
-  // a future Admin -> Featured Players page.
+  // placeholder numbers. The Hero Spotlight player and the Featured
+  // Player cards come from Admin -> Featured Players via
+  // app/lib/featuredPlayers.ts - genuine, account-owned profiles only.
   // "id", not "*": private player columns are not readable by visitors.
   const { count: playerCount } = await supabase
     .from("player")
