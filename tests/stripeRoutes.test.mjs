@@ -9,6 +9,7 @@ import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { resetState, captureLogs } from "./helpers/routeHarness.mjs";
+import Stripe from "stripe";
 
 // Registered after the harness, so it is asked first: the routes' relative
 // import of app/lib/stripe resolves to this stand-in (the real module needs
@@ -16,7 +17,8 @@ import { resetState, captureLogs } from "./helpers/routeHarness.mjs";
 const STRIPE_STUB = `data:text/javascript,${encodeURIComponent(`
   const state = () => globalThis.__routeTest;
   export const stripe = {
-    webhooks: { constructEvent: () => state().stripeEvent },
+    // Signature tests plug in the real Stripe SDK verifier (state().verifySignature).
+    webhooks: { constructEvent: (...args) => (state().verifySignature ? state().verifySignature(...args) : state().stripeEvent) },
     subscriptions: {
       retrieve: async (id) => { state().calls.push({ stripe: "subscriptions.retrieve", id }); return state().stripeSubscription(id); },
       cancel: async (id, params, options) => { state().calls.push({ stripe: "subscriptions.cancel", id, options }); return (state().cancelSubscription ?? (() => ({ id, status: "canceled" })))(id); },
@@ -574,6 +576,8 @@ test("checkout charges the configured USD 54/year price (checked at Stripe first
   assert.deepEqual(params.line_items, [{ price: PRICE_54, quantity: 1 }]);
   assert.equal(params.mode, "subscription");
   assert.deepEqual(params.automatic_tax, { enabled: false });
+  assert.deepEqual(params.payment_method_types, ["card"], "cards only");
+  assert.deepEqual(params.payment_method_options, { card: { restrictions: { brands_blocked: ["american_express", "discover_global_network"] } } }, "Visa and Mastercard only");
   assert.deepEqual(params.metadata, { user_id: USER.id, billing_cycle: "annual", currency: "USD", amount: "54" });
   assert.deepEqual(params.subscription_data.metadata, params.metadata);
   assert.equal(params.client_reference_id, USER.id);
@@ -653,4 +657,53 @@ test("the price never comes from the request: an inflated or reduced amount in t
   state.result = db({ "subscriptions:select": () => ok(null) });
   await checkoutWith({ cycle: "annual", currency: "USD", amount: 1, unit_amount: 100, price: "price_LEGACY_170" });
   assert.deepEqual(state.calls.find((c) => c.stripe === "checkout.sessions.create").params.line_items, [{ price: PRICE_54, quantity: 1 }]);
+});
+
+// === webhook signature ======================================================
+// The real Stripe SDK verifier (no network) checks every delivery against
+// STRIPE_WEBHOOK_SECRET. A request that fails it is refused with 400 before
+// anything is read from the database or Stripe, and nothing is written.
+
+const realWebhooks = new Stripe("sk_test_placeholder").webhooks;
+const signedDelivery = (payload, { secret = process.env.STRIPE_WEBHOOK_SECRET, timestamp, body = payload } = {}) => {
+  const header = realWebhooks.generateTestHeaderString({ payload, secret, ...(timestamp ? { timestamp } : {}) });
+  return webhook({ text: async () => body, headers: { get: (h) => (h === "stripe-signature" ? header : null) } });
+};
+const paidCheckoutEvent = JSON.stringify({
+  id: "evt_forged", object: "event", type: "checkout.session.completed", created: EVENT_CREATED,
+  data: { object: { id: "cs_forged", client_reference_id: USER.id, subscription: "sub_forged", payment_status: "paid" } },
+});
+
+for (const [name, send] of [
+  ["signed with the wrong secret", () => signedDelivery(paidCheckoutEvent, { secret: "whsec_not_the_real_secret" })],
+  ["body changed after signing", () => signedDelivery(paidCheckoutEvent, { body: paidCheckoutEvent.replace("cs_forged", "cs_tampered") })],
+  ["signature older than Stripe's 5-minute tolerance (replay)", () => signedDelivery(paidCheckoutEvent, { timestamp: Math.floor(Date.now() / 1000) - 600 })],
+  ["garbage signature header", () => webhook({ text: async () => paidCheckoutEvent, headers: { get: (h) => (h === "stripe-signature" ? "t=1,v1=deadbeef" : null) } })],
+]) {
+  test(`webhook: ${name} -> 400, nothing read or written`, async () => {
+    state.verifySignature = (...args) => realWebhooks.constructEvent(...args);
+    const { error } = console;
+    console.error = () => {}; // the route logs the rejection
+    let res;
+    try { res = await send(); } finally { console.error = error; }
+    assert.equal(res.status, 400);
+    assert.deepEqual(res.body, { error: "Invalid signature" });
+    assert.deepEqual(state.calls, [], "no database or Stripe call");
+  });
+}
+
+test("webhook: no stripe-signature header -> 400, nothing read or written", async () => {
+  state.verifySignature = (...args) => realWebhooks.constructEvent(...args);
+  const res = await webhook({ text: async () => paidCheckoutEvent, headers: { get: () => null } });
+  assert.equal(res.status, 400);
+  assert.deepEqual(res.body, { error: "Missing stripe-signature header" });
+  assert.deepEqual(state.calls, []);
+});
+
+test("webhook: a correctly signed delivery passes the same verifier (control)", async () => {
+  state.verifySignature = (...args) => realWebhooks.constructEvent(...args);
+  const ignored = JSON.stringify({ id: "evt_ok", object: "event", type: "customer.created", created: EVENT_CREATED, data: { object: { id: "cus_ok" } } });
+  const res = await signedDelivery(ignored);
+  assert.equal(res.status, 200);
+  assert.deepEqual(state.calls, [], "an ignored event type touches nothing");
 });

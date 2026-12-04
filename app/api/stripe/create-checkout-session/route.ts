@@ -15,12 +15,13 @@ import { checkAccountSuspended } from "../../../lib/accountSuspension";
 // refused before sign-in or any Stripe call, never charged at an old price.
 const NEW_SALE_ONLY_MESSAGE = "ScoutAfrica Premium is now available as one plan: USD 54 per year, tax included.";
 
-// Card, Apple Pay, and Google Pay all go through this SAME endpoint -
-// Stripe Checkout itself automatically shows Apple Pay / Google Pay as
-// options within the same payment element when the customer's browser/
-// device supports them; there's no separate "Apple Pay checkout" to
-// build. This keeps the unified-payment-page requirement genuinely true
-// rather than faking three code paths that all do the same thing.
+// Credit/debit card checkout. Stripe Checkout may also offer Apple Pay /
+// Google Pay inside the same page (they pay with the customer's card), but
+// only cards are accepted: Visa and Mastercard. American Express and the
+// Discover network (Discover, Diners Club) are blocked until Stripe confirms
+// they are enabled on the Live account; JCB is disabled at the account.
+const BLOCKED_CARD_BRANDS: ("american_express" | "discover_global_network")[] = ["american_express", "discover_global_network"];
+
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json();
@@ -164,6 +165,10 @@ if (!user) {
 },
       // The price already includes tax: Stripe must not calculate or add any.
       automatic_tax: { enabled: false },
+      // Cards only - not whatever else the Dashboard's payment-method
+      // settings switch on (e.g. Link or local methods).
+      payment_method_types: ["card"],
+      payment_method_options: { card: { restrictions: { brands_blocked: BLOCKED_CARD_BRANDS } } },
       line_items: [{ price: priceId, quantity: 1 }],
       metadata: {
         user_id: user.id,

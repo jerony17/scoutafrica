@@ -27,8 +27,11 @@ test("no application code calls Paystack, reads its keys or links to its routes"
   }
 });
 
-test("the payment picker offers Stripe (card, Apple Pay, Google Pay) and the PayPal flag only", () => {
+test("the payment picker offers PayPal and a Stripe card option (Visa, Mastercard) only", () => {
   const page = read("app/upgrade/page.tsx");
+  assert.match(page, /label: "💳 Credit or debit card \(Visa, Mastercard\)", provider: "stripe"/);
+  assert.doesNotMatch(page, /American Express|Amex|JCB|Diners|Discover|Apple Pay"|Google Pay"/, "no other card brand or wallet is advertised");
+  assert.match(page, /\[\.\.\.\(paypalAvailable \? \[PAYPAL_METHOD\] : \[\]\), \.\.\.\(STRIPE_ENABLED \? \[CARD_METHOD\] : \[\]\)\]/, "PayPal first, card second");
   assert.match(page, /type PaymentProvider = "stripe" \| "paypal";/);
   assert.doesNotMatch(page, /paystack/i);
   assert.match(page, /stripe: "\/api\/stripe\/create-checkout-session",/);

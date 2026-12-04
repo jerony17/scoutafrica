@@ -9,12 +9,9 @@ import { NEW_SALE_PRICE } from "../lib/pricing";
 // (lib/pricing.ts NEW_SALE_PRICE). No billing-cycle toggle, no currency
 // choice - the checkout routes accept nothing else.
 
-// Every payment method below routes through ONE provider endpoint -
-// card/Apple Pay/Google Pay all go through Stripe Checkout (which
-// surfaces wallets automatically when the browser/device supports them),
-// PayPal has its own. This is the genuine unified
-// experience the spec asks for: the user picks a method they recognize,
-// the routing behind it is an implementation detail they never see.
+// Two payment options: PayPal, and credit/debit card through Stripe
+// Checkout (which may also show Apple Pay / Google Pay on supported
+// devices - those pay with the customer's card).
 type PaymentProvider = "stripe" | "paypal";
 
 // PayPal is behind a build-time flag and off unless
@@ -24,19 +21,16 @@ type PaymentProvider = "stripe" | "paypal";
 // and the USD 54 plan id set). The server decides Sandbox vs Live.
 const PAYPAL_ENABLED = process.env.NEXT_PUBLIC_PAYPAL_ENABLED === "true";
 
-// Card / Apple Pay / Google Pay (Stripe) are behind the same kind of
-// build-time flag: hidden unless NEXT_PUBLIC_STRIPE_ENABLED is exactly
-// "true", so they stay off until the Stripe Live account and its USD 54
-// price are set up. The server refuses card checkout on its own anyway
-// (STRIPE_PRICE_ID_ANNUAL_54 missing or wrong -> 503); this only keeps
-// customers from being offered buttons that can't work.
+// Card (Stripe) is behind the same kind of build-time flag: hidden unless
+// NEXT_PUBLIC_STRIPE_ENABLED is exactly "true", so it stays off until the
+// Stripe Live account and its USD 54 price are set up. The server refuses
+// card checkout on its own anyway (STRIPE_PRICE_ID_ANNUAL_54 missing or
+// wrong -> 503); this only keeps customers from being offered a button
+// that can't work. Only Visa and Mastercard are advertised - the checkout
+// route blocks the other brands.
 const STRIPE_ENABLED = process.env.NEXT_PUBLIC_STRIPE_ENABLED === "true";
 
-const STRIPE_METHODS: { id: string; label: string; provider: PaymentProvider }[] = [
-  { id: "card", label: "💳 Visa / Mastercard / American Express", provider: "stripe" },
-  { id: "apple_pay", label: "🍎 Apple Pay", provider: "stripe" },
-  { id: "google_pay", label: "🤖 Google Pay", provider: "stripe" },
-];
+const CARD_METHOD = { id: "card", label: "💳 Credit or debit card (Visa, Mastercard)", provider: "stripe" as const };
 const PAYPAL_METHOD = { id: "paypal", label: "🅿️ PayPal", provider: "paypal" as const };
 
 const CHECKOUT_ENDPOINTS: Record<PaymentProvider, string> = {
@@ -119,7 +113,7 @@ export default function UpgradePage() {
     );
   }
 
-  const paymentMethods = [...(STRIPE_ENABLED ? STRIPE_METHODS : []), ...(paypalAvailable ? [PAYPAL_METHOD] : [])];
+  const paymentMethods = [...(paypalAvailable ? [PAYPAL_METHOD] : []), ...(STRIPE_ENABLED ? [CARD_METHOD] : [])];
 
   return (
     // pt-16 on mobile keeps the heading below the global NotificationBell
