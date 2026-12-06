@@ -7,7 +7,7 @@ interface PriceClient {
 }
 
 // Whether new card checkouts can be sold right now: the configured price
-// exists at Stripe and is exactly USD 54 per year, tax-inclusive
+// exists at Stripe and is exactly USD 54 per year, no tax added on top
 // (lib/stripeBilling.ts checkNewSalePriceDetails). Cached briefly per price
 // id, like the PayPal plan check (lib/paypal.ts checkNewSalePlan): a valid
 // price for at most PRICE_OK_TTL_MS, so a price archived at Stripe stops

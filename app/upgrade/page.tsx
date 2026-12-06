@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { supabase } from "../lib/supabase";
 import { NEW_SALE_PRICE } from "../lib/pricing";
 
-// New customers are offered exactly one plan: USD 54 per year, tax included
+// New customers are offered exactly one plan: USD 54 per year, billed annually
 // (lib/pricing.ts NEW_SALE_PRICE). No billing-cycle toggle, no currency
 // choice - the checkout routes accept nothing else.
 
@@ -137,14 +137,14 @@ export default function UpgradePage() {
             <span className="text-4xl font-bold text-gray-900">{PRICE_LABEL}</span>
             <span className="text-gray-500"> / year</span>
           </p>
-          <p className="text-sm text-gray-600 mt-2">Tax included. Billed once a year in USD.</p>
+          <p className="text-sm text-gray-600 mt-2">{PRICE_LABEL} USD per year, billed annually.</p>
           <p className="text-xs text-gray-400 mt-1">Renews every year until you cancel. Cancel anytime from your membership page.</p>
         </div>
 
         {/* Payment methods */}
         <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6">
           <h2 className="font-bold text-lg mb-1">Choose Payment Method</h2>
-          <p className="text-gray-500 text-sm mb-4">{PRICE_LABEL} / year, tax included</p>
+          <p className="text-gray-500 text-sm mb-4">{PRICE_LABEL} USD per year, billed annually.</p>
 
           {paymentMethods.length === 0 && (
             <p className="text-sm text-gray-600">

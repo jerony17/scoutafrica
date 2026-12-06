@@ -36,10 +36,11 @@ test("legacy PayPal prices stay 16/month and 170/year (renewal recognition only)
   assert.ok(Object.isFrozen(LEGACY_PAYPAL_PRICES), "cannot be changed at runtime");
 });
 
-test("customer-facing new-sale pages show only USD 54/year, tax included - no old prices, toggles or currency picker", () => {
+test("customer-facing new-sale pages show only USD 54/year, billed annually - no tax claim, old prices, toggles or currency picker", () => {
   const upgrade = readFileSync("app/upgrade/page.tsx", "utf8");
   assert.match(upgrade, /NEW_SALE_PRICE/);
-  assert.match(upgrade, /Tax included/);
+  assert.equal(upgrade.split("{PRICE_LABEL} USD per year, billed annually.").length - 1, 2, "neutral wording on the plan card and the payment box");
+  assert.doesNotMatch(upgrade, /tax included|tax-inclusive|incl. tax/i, "no tax-inclusive claim shown to customers");
   assert.match(upgrade, /body: JSON\.stringify\(\{ cycle: NEW_SALE_PRICE\.cycle, currency: NEW_SALE_PRICE\.currency \}\)/);
   for (const page of ["app/upgrade/page.tsx", "app/membership/page.tsx", "app/components/MembershipStatus.tsx"]) {
     const src = readFileSync(page, "utf8");
@@ -389,7 +390,7 @@ test("checkout never falls back to a legacy plan: monthly, non-USD or old-tab re
     const state = resetState({ user: USER, rpc: notSuspended, result: lapsed() });
     const res = await startCheckout(body);
     assert.equal(res.status, 400, JSON.stringify(body));
-    assert.equal(res.body.error, "ScoutAfrica Premium is now available as one plan: USD 54 per year, tax included.");
+    assert.equal(res.body.error, "ScoutAfrica Premium is now available as one plan: $54 USD per year, billed annually.");
     assert.deepEqual(state.calls, [], "no sign-in or database call");
     assert.equal(requests.length, 0, "PayPal never contacted");
   }

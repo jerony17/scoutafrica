@@ -17,7 +17,7 @@ import {
 } from "../../../lib/paypal";
 import { conflictingSubscription } from "../../../lib/paypalBilling";
 
-const NEW_SALE_ONLY_MESSAGE = "ScoutAfrica Premium is now available as one plan: USD 54 per year, tax included.";
+const NEW_SALE_ONLY_MESSAGE = "ScoutAfrica Premium is now available as one plan: $54 USD per year, billed annually.";
 
 // Starts a PayPal subscription and returns PayPal's approval URL for the
 // browser to redirect to - same contract as the Stripe route

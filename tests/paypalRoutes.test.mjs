@@ -124,7 +124,7 @@ test("checkout: signed out -> 401; invalid cycle or non-USD -> 400; never reache
   assert.equal((await checkout(checkoutRequest({ cycle: "weekly", currency: "USD" }))).status, 400);
   const eur = await checkout(checkoutRequest({ cycle: "annual", currency: "EUR" }));
   assert.equal(eur.status, 400);
-  assert.deepEqual(eur.body, { error: "ScoutAfrica Premium is now available as one plan: USD 54 per year, tax included." });
+  assert.deepEqual(eur.body, { error: "ScoutAfrica Premium is now available as one plan: $54 USD per year, billed annually." });
   assert.equal(requests.length, 0);
 });
 

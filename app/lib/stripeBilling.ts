@@ -196,7 +196,7 @@ export type PriceCheck = { ok: true } | { ok: false; reason: string };
 
 // Whether the configured Stripe Price (STRIPE_PRICE_ID_ANNUAL_54) is exactly
 // the one plan new customers may buy: active, recurring once a year, a fixed
-// USD 54.00 per unit, tax-inclusive, no trial. Anything else - including a
+// USD 54.00 per unit, no tax added on top, no trial. Anything else - including a
 // legacy monthly/USD 170 price put into the variable by mistake - fails, and
 // card checkout stays closed rather than charging a different amount.
 export function checkNewSalePriceDetails(
@@ -216,9 +216,41 @@ export function checkNewSalePriceDetails(
   if (price.billing_scheme !== undefined && price.billing_scheme !== "per_unit") return { ok: false, reason: `price billing scheme is ${price.billing_scheme}, expected per_unit` };
   if (price.currency?.toLowerCase() !== expected.currency.toLowerCase()) return { ok: false, reason: `price currency is ${price.currency ?? "missing"}, expected ${expected.currency}` };
   if (price.unit_amount !== expected.amountMinor) return { ok: false, reason: `price amount is ${price.unit_amount ?? "missing"}, expected ${expected.amountMinor}` };
-  // Exclusive (or unspecified) tax behaviour would add tax on top once Stripe
-  // Tax is enabled - more than the advertised total.
-  if (price.tax_behavior !== "inclusive") return { ok: false, reason: `price tax behavior is ${price.tax_behavior ?? "missing"}, expected inclusive` };
+  // Exclusive tax behaviour adds tax on top of the amount - refused, as is a
+  // missing value. "unspecified" is accepted because checkout never
+  // calculates tax (automatic_tax disabled, no tax rates), so Stripe charges
+  // exactly unit_amount at checkout and on every renewal; the checkout route
+  // also checks each new session's total and tax before the customer sees it.
+  // Revisit this if Stripe Tax is ever enabled for checkout.
+  if (price.tax_behavior !== "inclusive" && price.tax_behavior !== "unspecified") {
+    return { ok: false, reason: `price tax behavior is ${price.tax_behavior ?? "missing"}, expected inclusive or unspecified` };
+  }
+  return { ok: true };
+}
+
+export interface StripeSessionTotals {
+  amount_total?: number | null;
+  currency?: string | null;
+  total_details?: { amount_tax?: number | null } | null;
+}
+
+// Whether a just-created Checkout Session charges exactly the one plan: the
+// expected total, in the expected currency, with no tax added (amount_tax
+// must be reported and be 0). Checked before the customer is sent to it.
+export function checkNewSaleSessionTotals(
+  session: StripeSessionTotals | null | undefined,
+  expected: { amountMinor: number; currency: string }
+): PriceCheck {
+  if (!session) return { ok: false, reason: "no session returned by Stripe" };
+  if (session.amount_total !== expected.amountMinor) {
+    return { ok: false, reason: `session total is ${session.amount_total ?? "missing"}, expected ${expected.amountMinor}` };
+  }
+  if (session.currency?.toLowerCase() !== expected.currency.toLowerCase()) {
+    return { ok: false, reason: `session currency is ${session.currency ?? "missing"}, expected ${expected.currency}` };
+  }
+  if (session.total_details?.amount_tax !== 0) {
+    return { ok: false, reason: `session tax is ${session.total_details?.amount_tax ?? "missing"}, expected 0` };
+  }
   return { ok: true };
 }
 

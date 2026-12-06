@@ -9,6 +9,8 @@ import { readFileSync } from "node:fs";
 import {
   PAST_DUE_FROM_STATUSES,
   accessAfterInvoicePaid,
+  checkNewSaleSessionTotals,
+  checkNewSalePriceDetails,
   checkoutActivation,
   eventCreatedIso,
   invoicePaidAtIso,
@@ -426,4 +428,55 @@ test("every outcome the database can return is one the route knows", () => {
   assert.ok(outcomes.length >= 17);
   const revoked = outcomes.filter((o) => mustCancelAtStripe({ outcome: o }));
   assert.deepEqual(revoked.sort(), ["already_revoked", "dispute_lost_access_revoked", "refund_full_access_revoked", "revoked_not_restored"]);
+});
+
+// === New-sale price and session totals (USD 54 / year, no tax added) ===
+
+const EXPECTED_PRICE = { priceId: "price_54", amountMinor: 5400, currency: "USD" };
+const price54 = (over = {}) => ({
+  id: "price_54", active: true, type: "recurring", currency: "usd", unit_amount: 5400, billing_scheme: "per_unit",
+  tax_behavior: "inclusive", recurring: { interval: "year", interval_count: 1, usage_type: "licensed", trial_period_days: null },
+  product: { active: true }, ...over,
+});
+
+test("price tax behaviour: inclusive and unspecified are accepted (no tax is calculated at checkout)", () => {
+  assert.deepEqual(checkNewSalePriceDetails(price54({ tax_behavior: "inclusive" }), EXPECTED_PRICE), { ok: true });
+  assert.deepEqual(checkNewSalePriceDetails(price54({ tax_behavior: "unspecified" }), EXPECTED_PRICE), { ok: true });
+});
+
+test("price tax behaviour: exclusive, null, missing or anything else is refused", () => {
+  for (const [label, over] of [["exclusive", { tax_behavior: "exclusive" }], ["null", { tax_behavior: null }], ["missing", { tax_behavior: undefined }], ["unknown value", { tax_behavior: "INCLUSIVE" }]]) {
+    const check = checkNewSalePriceDetails(price54(over), EXPECTED_PRICE);
+    assert.equal(check.ok, false, label);
+    assert.match(check.reason, /tax behavior is .*expected inclusive or unspecified/, label);
+  }
+});
+
+test("an unspecified-tax price must still pass every other check", () => {
+  for (const over of [
+    { unit_amount: 6000 }, { currency: "jpy" }, { active: false }, { recurring: { interval: "month", interval_count: 1 } },
+    { recurring: { interval: "year", interval_count: 2 } }, { recurring: { interval: "year", interval_count: 1, trial_period_days: 7 } },
+    { type: "one_time", recurring: null }, { product: { active: false } }, { id: "price_other" },
+  ]) {
+    assert.equal(checkNewSalePriceDetails(price54({ tax_behavior: "unspecified", ...over }), EXPECTED_PRICE).ok, false, JSON.stringify(over));
+  }
+});
+
+test("session totals: exactly 5400 USD with tax reported as 0 is the only accepted session", () => {
+  const ok = { amount_total: 5400, currency: "usd", total_details: { amount_tax: 0 } };
+  const expected = { amountMinor: 5400, currency: "USD" };
+  assert.deepEqual(checkNewSaleSessionTotals(ok, expected), { ok: true });
+  for (const [label, session, reason] of [
+    ["more than 54", { ...ok, amount_total: 5940 }, /total is 5940/],
+    ["less than 54", { ...ok, amount_total: 100 }, /total is 100/],
+    ["total missing", { ...ok, amount_total: null }, /total is missing/],
+    ["other currency", { ...ok, currency: "eur" }, /currency is eur/],
+    ["tax added", { ...ok, total_details: { amount_tax: 540 } }, /tax is 540/],
+    ["tax not reported", { ...ok, total_details: null }, /tax is missing/],
+    ["no session", null, /no session/],
+  ]) {
+    const check = checkNewSaleSessionTotals(session, expected);
+    assert.equal(check.ok, false, label);
+    assert.match(check.reason, reason, label);
+  }
 });

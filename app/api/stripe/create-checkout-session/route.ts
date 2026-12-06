@@ -4,17 +4,17 @@ import { cookies } from "next/headers";
 import { stripe } from "../../../lib/stripe";
 import { NEW_SALE_PRICE, getNewSaleAmount, toStripeAmount } from "../../../lib/pricing";
 import { checkRateLimit } from "../../../lib/rateLimit";
-import { stripeCheckoutConflict } from "../../../lib/stripeBilling";
+import { checkNewSaleSessionTotals, stripeCheckoutConflict } from "../../../lib/stripeBilling";
 import { checkNewSalePrice } from "../../../lib/stripeNewSalePrice";
 import { supabaseAdmin } from "../../../lib/supabaseAdmin";
 import { checkAccountSuspended } from "../../../lib/accountSuspension";
 import { checkoutBlockReason } from "../../../lib/stripeMode";
 
-// New customers can buy exactly one plan: USD 54 per year, tax included
+// New customers can buy exactly one plan: USD 54 per year, billed annually
 // (lib/pricing.ts NEW_SALE_PRICE). A request for anything else - e.g. from a
 // browser tab still showing the old monthly or multi-currency page - is
 // refused before sign-in or any Stripe call, never charged at an old price.
-const NEW_SALE_ONLY_MESSAGE = "ScoutAfrica Premium is now available as one plan: USD 54 per year, tax included.";
+const NEW_SALE_ONLY_MESSAGE = "ScoutAfrica Premium is now available as one plan: $54 USD per year, billed annually.";
 
 // Credit/debit card checkout. Stripe Checkout may also offer Apple Pay /
 // Google Pay inside the same page (they pay with the customer's card), but
@@ -203,6 +203,26 @@ if (!user) {
       success_url: `${siteUrl}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: `${siteUrl}/payment/cancelled`,
     });
+
+    // Before the customer is sent to it: the session must charge exactly the
+    // one plan - USD 54.00, no tax added. Anything else (e.g. a Dashboard or
+    // Stripe Tax setting that adds tax) expires the session and closes card
+    // checkout, so nobody can pay a different amount. The URL is never
+    // returned; if expiring fails, Stripe expires the session within 24 hours.
+    const totals = checkNewSaleSessionTotals(session, {
+      amountMinor: toStripeAmount(amount, saleCurrency),
+      currency: saleCurrency,
+    });
+    if (!totals.ok) {
+      console.error(`Stripe checkout session ${session.id} refused: ${totals.reason}`);
+      await stripe.checkout.sessions
+        .expire(session.id)
+        .catch((err) => console.error(`Could not expire refused Stripe checkout session ${session.id}:`, err));
+      return NextResponse.json(
+        { error: "Card checkout is temporarily unavailable. Please try again later." },
+        { status: 503 }
+      );
+    }
 
     if (!session.url) {
       return NextResponse.json({ error: "Failed to create checkout session" }, { status: 500 });

@@ -29,7 +29,9 @@ import { join } from "node:path";
 
 const TEST_REF = "gdoadajmggmawiiyoaus";
 const FIXTURE_USER = "d2fa8740-bc0f-472b-9aaf-f3dd0c7de49f";
-const SANDBOX_PRICE_54 = "price_1UiWa7QpfkmvLNfzvD60iv3d";
+// The sandbox's USD 54 / year price with tax behaviour unspecified - the same
+// configuration as the Live price (price_1UiywoRgRed87rZG2CSNmurm).
+const SANDBOX_PRICE_54 = "price_1UjdbJQpfkmvLNfzQEMgaIeH";
 const SITE = "https://scoutafrica-step9.test";
 const EDGE = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
 const root = new URL("../../", import.meta.url);
@@ -146,9 +148,9 @@ try {
   const sessionId = answer.url.match(/(cs_test_[A-Za-z0-9]+)/)[1];
   created.stripe.push(sessionId);
   const s0 = cli("get", `/v1/checkout/sessions/${sessionId}`, { "expand[]": "line_items" });
-  check("session: USD 54.00/year via the configured price, tax inclusive, no tax added, test mode",
+  check("session: USD 54.00/year via the configured price (tax behaviour unspecified, like Live), no tax added, test mode",
     [s0.livemode, s0.amount_total, s0.currency, s0.line_items.data[0].price.id, s0.line_items.data[0].price.recurring.interval, s0.line_items.data[0].price.tax_behavior, s0.automatic_tax.enabled, s0.client_reference_id],
-    [false, 5400, "usd", SANDBOX_PRICE_54, "year", "inclusive", false, FIXTURE_USER]);
+    [false, 5400, "usd", SANDBOX_PRICE_54, "year", "unspecified", false, FIXTURE_USER]);
 
   // 2. Pay the hosted page in headless Edge with the Stripe test card.
   // The card form lives in Stripe's cross-origin "Secure payment input frame".

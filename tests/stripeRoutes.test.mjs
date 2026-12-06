@@ -35,7 +35,17 @@ const STRIPE_STUB = `data:text/javascript,${encodeURIComponent(`
     },
     checkout: {
       sessions: {
-        create: async (params) => { state().calls.push({ stripe: "checkout.sessions.create", params }); return { url: "https://checkout.stripe.test/session" }; },
+        // What Stripe returns for the USD 54 plan; state().checkoutSession overrides it.
+        create: async (params) => {
+          state().calls.push({ stripe: "checkout.sessions.create", params });
+          const session = { id: "cs_NEW", url: "https://checkout.stripe.test/session", amount_total: 5400, currency: "usd", total_details: { amount_tax: 0 } };
+          return state().checkoutSession ? state().checkoutSession(session) : session;
+        },
+        expire: async (id) => {
+          state().calls.push({ stripe: "checkout.sessions.expire", id });
+          if (state().expireFails) throw new Error("SIMULATED expire failure");
+          return { id, status: "expired" };
+        },
       },
     },
     prices: {
@@ -654,7 +664,7 @@ test("monthly, non-USD or malformed requests (e.g. an old browser tab) are refus
     state = resetState({ user: USER, stripeSubscription: () => stripeSubscription("active") });
     const res = await checkoutWith(body);
     assert.equal(res.status, 400, JSON.stringify(body));
-    assert.equal(res.body.error, "ScoutAfrica Premium is now available as one plan: USD 54 per year, tax included.");
+    assert.equal(res.body.error, "ScoutAfrica Premium is now available as one plan: $54 USD per year, billed annually.");
     assert.deepEqual(state.calls, [], `${JSON.stringify(body)}: no sign-in, database or Stripe call`);
   }
 });
@@ -899,4 +909,71 @@ test("source: the checkout gate runs before the request body, sign-in and every 
   const mode = webhookSrc.indexOf("webhookModeDecision(event.livemode");
   const firstHandler = webhookSrc.indexOf("switch (event.type)");
   assert.ok(verify > 0 && mode > verify && firstHandler > mode, "signature -> mode check -> handlers");
+});
+
+// === New-sale tax behaviour and the session amount guard ====================
+
+test("checkout with the Live-style price (tax behaviour unspecified) proceeds; automatic tax stays off", async () => {
+  state.rpc = notSuspended;
+  state.result = db({ "subscriptions:select": () => ok(null) });
+  state.stripePrice = () => price54({ tax_behavior: "unspecified" });
+  const res = await startCheckout();
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body, { url: "https://checkout.stripe.test/session" });
+  const params = state.calls.find((c) => c.stripe === "checkout.sessions.create").params;
+  assert.deepEqual(params.automatic_tax, { enabled: false });
+  assert.deepEqual(params.line_items, [{ price: PRICE_54, quantity: 1 }]);
+  assert.ok(!stripeCalls(state).includes("checkout.sessions.expire"));
+});
+
+for (const [name, over] of [["null", { tax_behavior: null }], ["missing", { tax_behavior: undefined }]]) {
+  test(`checkout with a price whose tax behaviour is ${name} -> 503, no session created`, async () => {
+    state.rpc = notSuspended;
+    state.result = db({ "subscriptions:select": () => ok(null) });
+    state.stripePrice = () => price54(over);
+    const { res } = await quietly(() => startCheckout());
+    assert.equal(res.status, 503);
+    assert.ok(!stripeCalls(state).includes("checkout.sessions.create"));
+  });
+}
+
+for (const [name, session, reason] of [
+  ["charges more than USD 54 (e.g. tax added on top)", (s) => ({ ...s, amount_total: 5940, total_details: { amount_tax: 540 } }), /session total is 5940/],
+  ["adds tax inside the same total", (s) => ({ ...s, total_details: { amount_tax: 491 } }), /session tax is 491/],
+  ["charges less than USD 54", (s) => ({ ...s, amount_total: 100 }), /session total is 100/],
+  ["is in another currency", (s) => ({ ...s, currency: "eur" }), /session currency is eur/],
+  ["does not report its tax", (s) => ({ ...s, total_details: null }), /session tax is missing/],
+]) {
+  test(`a created session that ${name} is expired at once and the customer is not sent to it (503)`, async () => {
+    state.rpc = notSuspended;
+    state.result = db({ "subscriptions:select": () => ok(null) });
+    state.checkoutSession = session;
+    const { value: res, lines } = await quietWarn(() => startCheckout());
+    assert.equal(res.status, 503);
+    assert.deepEqual(res.body, { error: "Card checkout is temporarily unavailable. Please try again later." });
+    assert.ok(!JSON.stringify(res.body).includes("checkout.stripe.test"), "no checkout URL returned");
+    assert.deepEqual(stripeCalls(state), ["prices.retrieve", "checkout.sessions.create", "checkout.sessions.expire"]);
+    assert.equal(state.calls.find((c) => c.stripe === "checkout.sessions.expire").id, "cs_NEW");
+    assert.ok(lines.some((l) => reason.test(l)), lines.join("\n"));
+  });
+}
+
+test("if expiring a refused session fails, the customer is still not sent to it (503) and the failure is logged", async () => {
+  state.rpc = notSuspended;
+  state.result = db({ "subscriptions:select": () => ok(null) });
+  state.checkoutSession = (s) => ({ ...s, amount_total: 5940 });
+  state.expireFails = true;
+  const { value: res, lines } = await quietWarn(() => startCheckout());
+  assert.equal(res.status, 503);
+  assert.ok(!JSON.stringify(res.body).includes("checkout.stripe.test"));
+  assert.ok(lines.some((l) => l.includes("Could not expire refused Stripe checkout session cs_NEW")));
+});
+
+test("source: the amount guard runs after the session is created and before its URL is returned", () => {
+  const src = readFileSync(new URL("../app/api/stripe/create-checkout-session/route.ts", import.meta.url), "utf8");
+  const created = src.indexOf("stripe.checkout.sessions.create(");
+  const guard = src.indexOf("checkNewSaleSessionTotals(session");
+  const urlReturned = src.indexOf("NextResponse.json({ url: session.url })");
+  assert.ok(created > 0 && guard > created && urlReturned > guard, "create -> amount guard -> URL");
+  assert.match(src, /automatic_tax: \{ enabled: false \}/);
 });
