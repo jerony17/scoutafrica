@@ -8,6 +8,7 @@ import { stripeCheckoutConflict } from "../../../lib/stripeBilling";
 import { checkNewSalePrice } from "../../../lib/stripeNewSalePrice";
 import { supabaseAdmin } from "../../../lib/supabaseAdmin";
 import { checkAccountSuspended } from "../../../lib/accountSuspension";
+import { checkoutBlockReason } from "../../../lib/stripeMode";
 
 // New customers can buy exactly one plan: USD 54 per year, tax included
 // (lib/pricing.ts NEW_SALE_PRICE). A request for anything else - e.g. from a
@@ -23,6 +24,21 @@ const NEW_SALE_ONLY_MESSAGE = "ScoutAfrica Premium is now available as one plan:
 const BLOCKED_CARD_BRANDS: ("american_express" | "discover_global_network")[] = ["american_express", "discover_global_network"];
 
 export async function POST(request: NextRequest) {
+  // First, before reading the request, sign-in or any database or Stripe
+  // call: card checkout must be switched on (the same build-time flag that
+  // shows the card button on /upgrade) and, on the Production deployment,
+  // run on a Live key (lib/stripeMode.ts). Calling this route directly
+  // can't get around a hidden button.
+  const blocked = checkoutBlockReason({
+    stripeEnabledFlag: process.env.NEXT_PUBLIC_STRIPE_ENABLED,
+    secretKey: process.env.STRIPE_SECRET_KEY,
+    vercelEnv: process.env.VERCEL_ENV,
+  });
+  if (blocked) {
+    console.warn(`Stripe checkout refused: ${blocked}`);
+    return NextResponse.json({ error: "Card payment is not available." }, { status: 503 });
+  }
+
   try {
     const body = await request.json();
     const cycle: unknown = body?.cycle ?? NEW_SALE_PRICE.cycle;

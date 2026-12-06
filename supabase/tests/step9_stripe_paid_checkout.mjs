@@ -50,6 +50,13 @@ if (origin !== `https://${TEST_REF}.supabase.co`) {
 process.env.NEXT_PUBLIC_SUPABASE_URL = origin;
 process.env.SUPABASE_SERVICE_ROLE_KEY = envFile.SUPABASE_SERVICE_ROLE_KEY;
 process.env.STRIPE_WEBHOOK_SECRET = `whsec_step9${randomBytes(16).toString("hex")}`;
+// Sandbox mode for the app's Stripe mode rules (app/lib/stripeMode.ts). A mode
+// marker, not a credential: the routes' Stripe client is replaced by
+// 058_stripe_cli.mjs, whose real API calls use the logged-in Sandbox CLI (or
+// the Sandbox restricted key); this value is never sent anywhere.
+process.env.STRIPE_SECRET_KEY = "sk_test_mode_marker_not_a_credential";
+delete process.env.VERCEL_ENV; // never the Production deployment
+process.env.NEXT_PUBLIC_STRIPE_ENABLED = "true"; // card checkout on, as when activated
 
 // --- the real webhook route; only next/server, server-only and lib/stripe replaced
 const ADAPTER = new URL("supabase/tests/058_stripe_cli.mjs", root).href;

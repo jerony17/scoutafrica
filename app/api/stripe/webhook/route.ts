@@ -16,6 +16,7 @@ import {
   stripeAmountToMajor,
   type StripeApplyResult,
 } from "../../../lib/stripeBilling";
+import { webhookModeDecision } from "../../../lib/stripeMode";
 
 const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET!;
 
@@ -46,6 +47,31 @@ export async function POST(request: NextRequest) {
   } catch (err) {
     console.error("Stripe webhook signature verification failed:", err);
     return NextResponse.json({ error: "Invalid signature" }, { status: 400 });
+  }
+
+  // Only after the signature is verified: the event's mode must match this
+  // deployment's (lib/stripeMode.ts). A Sandbox/test event never changes
+  // anything in Production (200, so Stripe stops redelivering it); an event
+  // the configured key can't handle - e.g. a Live event while the key is
+  // still a Sandbox key - answers 500 so Stripe redelivers it once fixed.
+  const modeDecision = webhookModeDecision(event.livemode, {
+    secretKey: process.env.STRIPE_SECRET_KEY,
+    vercelEnv: process.env.VERCEL_ENV,
+  });
+  if (modeDecision.action !== "process") {
+    const line = JSON.stringify({
+      msg: modeDecision.action === "ignore" ? "stripe_webhook_ignored" : "stripe_webhook_not_processed",
+      event_id: event.id,
+      event_type: event.type,
+      livemode: event.livemode,
+      reason: modeDecision.reason,
+    });
+    if (modeDecision.action === "ignore") {
+      console.warn(line);
+      return NextResponse.json({ received: true, ignored: "mode_mismatch" });
+    }
+    console.error(`${line} NEEDS ATTENTION: Stripe will redeliver this event.`);
+    return NextResponse.json({ error: "Webhook not processed: Stripe mode misconfigured" }, { status: 500 });
   }
 
   try {

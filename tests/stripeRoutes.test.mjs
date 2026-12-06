@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { resetState, captureLogs } from "./helpers/routeHarness.mjs";
 import Stripe from "stripe";
+import { readFileSync } from "node:fs";
 
 // Registered after the harness, so it is asked first: the routes' relative
 // import of app/lib/stripe resolves to this stand-in (the real module needs
@@ -53,6 +54,11 @@ registerHooks({
 
 process.env.STRIPE_WEBHOOK_SECRET = "whsec_test_placeholder";
 process.env.NEXT_PUBLIC_SITE_URL = "https://site.test";
+// A Sandbox deployment with card checkout on (lib/stripeMode.ts). The key is
+// a placeholder: the Stripe client is the stand-in above, nothing is sent.
+process.env.STRIPE_SECRET_KEY = "sk_test_unit_placeholder_never_sent";
+process.env.NEXT_PUBLIC_STRIPE_ENABLED = "true";
+delete process.env.VERCEL_ENV;
 const PRICE_54 = "price_NEW_SALE_54";
 process.env.STRIPE_PRICE_ID_ANNUAL_54 = PRICE_54;
 
@@ -126,8 +132,9 @@ beforeEach(() => {
 });
 
 const EVENT_CREATED = 1764633600; // 2025-12-02T00:00:00Z
-const deliver = (type, object, id = `evt_${type.replaceAll(".", "_")}`) => {
-  state.stripeEvent = { id, type, created: EVENT_CREATED, data: { object } };
+// Sandbox events (livemode: false), matching the test key above.
+const deliver = (type, object, id = `evt_${type.replaceAll(".", "_")}`, livemode = false) => {
+  state.stripeEvent = { id, type, created: EVENT_CREATED, livemode, data: { object } };
   return webhook({ text: async () => "{}", headers: { get: (h) => (h === "stripe-signature" ? "t=1,v1=test" : null) } });
 };
 
@@ -702,8 +709,194 @@ test("webhook: no stripe-signature header -> 400, nothing read or written", asyn
 
 test("webhook: a correctly signed delivery passes the same verifier (control)", async () => {
   state.verifySignature = (...args) => realWebhooks.constructEvent(...args);
-  const ignored = JSON.stringify({ id: "evt_ok", object: "event", type: "customer.created", created: EVENT_CREATED, data: { object: { id: "cus_ok" } } });
+  const ignored = JSON.stringify({ id: "evt_ok", object: "event", type: "customer.created", created: EVENT_CREATED, livemode: false, data: { object: { id: "cus_ok" } } });
   const res = await signedDelivery(ignored);
   assert.equal(res.status, 200);
   assert.deepEqual(state.calls, [], "an ignored event type touches nothing");
+});
+
+// === Stripe mode: checkout gate and Sandbox events (lib/stripeMode.ts) ======
+
+const LIVE_KEY = "sk_live_unit_placeholder_never_sent";
+const TEST_KEY = "sk_test_unit_placeholder_never_sent";
+// Runs fn with these environment variables (undefined = unset), then restores them.
+async function withEnv(vars, fn) {
+  const saved = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
+  const apply = (values) => {
+    for (const [k, v] of Object.entries(values)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  };
+  apply(vars);
+  try {
+    return await fn();
+  } finally {
+    apply(saved);
+  }
+}
+// Captures the route's warn/error lines while fn runs.
+async function quietWarn(fn) {
+  const { warn, error } = console;
+  const lines = [];
+  console.warn = console.error = (...a) => lines.push(a.map(String).join(" "));
+  try {
+    return { value: await fn(), lines };
+  } finally {
+    Object.assign(console, { warn, error });
+  }
+}
+
+for (const flag of [undefined, "", "false", "TRUE", "1", " true"]) {
+  test(`checkout: NEXT_PUBLIC_STRIPE_ENABLED=${JSON.stringify(flag)} -> 503 before sign-in, rate limit, database or Stripe`, async () => {
+    state.rpc = notSuspended;
+    state.result = db({ "subscriptions:select": () => ok(null) });
+    const { value: res, lines } = await quietWarn(() => withEnv({ NEXT_PUBLIC_STRIPE_ENABLED: flag }, () => startCheckout()));
+    assert.equal(res.status, 503);
+    assert.deepEqual(res.body, { error: "Card payment is not available." });
+    assert.deepEqual(state.calls, [], "nothing called at all");
+    assert.ok(lines.some((l) => l.includes("card_checkout_disabled")));
+  });
+}
+
+for (const [name, key, reason] of [
+  ["a Sandbox key", TEST_KEY, "production_requires_live_key"],
+  ["a Sandbox restricted key", "rk_test_unit_placeholder", "production_requires_live_key"],
+  ["no key", undefined, "stripe_key_not_configured"],
+  ["an invalid key", "not_a_stripe_key", "stripe_key_not_configured"],
+]) {
+  test(`checkout on the Production deployment with ${name} -> 503, no Sandbox session can be sold`, async () => {
+    state.rpc = notSuspended;
+    state.result = db({ "subscriptions:select": () => ok(null) });
+    const { value: res, lines } = await quietWarn(() =>
+      withEnv({ VERCEL_ENV: "production", STRIPE_SECRET_KEY: key, NEXT_PUBLIC_STRIPE_ENABLED: "true" }, () => startCheckout())
+    );
+    assert.equal(res.status, 503);
+    assert.deepEqual(state.calls, []);
+    assert.ok(lines.some((l) => l.includes(reason)), lines.join("\n"));
+  });
+}
+
+for (const key of [LIVE_KEY, "rk_live_unit_placeholder"]) {
+  test(`checkout on the Production deployment with a Live key (${key.slice(0, 8)}) and the flag on proceeds to Stripe`, async () => {
+    state.rpc = notSuspended;
+    state.result = db({ "subscriptions:select": () => ok(null) });
+    const res = await withEnv({ VERCEL_ENV: "production", STRIPE_SECRET_KEY: key, NEXT_PUBLIC_STRIPE_ENABLED: "true" }, () => startCheckout());
+    assert.equal(res.status, 200);
+    assert.deepEqual(stripeCalls(state), ["prices.retrieve", "checkout.sessions.create"]);
+  });
+}
+
+// Sandbox events of every handled type - including the paid checkout that
+// would grant Premium.
+const sandboxEvents = [
+  ["checkout.session.completed (paid)", () => deliver("checkout.session.completed", session(), "evt_sbx_cs", false)],
+  ["invoice.payment_succeeded (renewal)", () => deliver("invoice.payment_succeeded", invoice(), "evt_sbx_inv", false)],
+  ["invoice.payment_failed", () => deliver("invoice.payment_failed", invoice(), "evt_sbx_fail", false)],
+  ["customer.subscription.updated", () => deliver("customer.subscription.updated", stripeSubscription("active"), "evt_sbx_upd", false)],
+  ["customer.subscription.deleted", () => deliver("customer.subscription.deleted", stripeSubscription("canceled"), "evt_sbx_del", false)],
+  ["charge.refunded", () => deliver("charge.refunded", { id: "ch_SBX", payment_intent: "pi_SBX" }, "evt_sbx_ref", false)],
+  ["charge.dispute.closed (lost)", () => deliver("charge.dispute.closed", { id: "dp_SBX", charge: "ch_SBX", payment_intent: "pi_SBX", status: "lost", amount: 5400, currency: "usd" }, "evt_sbx_dp", false)],
+];
+for (const key of [TEST_KEY, LIVE_KEY, undefined]) {
+  for (const [name, send] of sandboxEvents) {
+    test(`Production webhook, ${key ? key.slice(0, 8) : "no"} key: Sandbox ${name} -> 200 ignored, nothing read, written or granted`, async () => {
+      state.result = db({}); // any database call would throw
+      const { value: res, lines } = await quietWarn(() => withEnv({ VERCEL_ENV: "production", STRIPE_SECRET_KEY: key }, send));
+      assert.equal(res.status, 200);
+      assert.deepEqual(res.body, { received: true, ignored: "mode_mismatch" });
+      assert.deepEqual(state.calls, [], "no database, RPC or Stripe call");
+      assert.ok(lines.some((l) => l.includes("stripe_webhook_ignored")));
+    });
+  }
+}
+
+for (const [name, key] of [["a Sandbox key", TEST_KEY], ["no key", undefined], ["an invalid key", "garbage"]]) {
+  test(`Production webhook with ${name}: a LIVE event -> 500 so Stripe redelivers it (never silently dropped), nothing written`, async () => {
+    state.result = db({});
+    const { value: res, lines } = await quietWarn(() =>
+      withEnv({ VERCEL_ENV: "production", STRIPE_SECRET_KEY: key }, () => deliver("checkout.session.completed", session(), "evt_live_cs", true))
+    );
+    assert.equal(res.status, 500);
+    assert.deepEqual(state.calls, []);
+    assert.ok(lines.some((l) => l.includes("stripe_webhook_not_processed") && l.includes("NEEDS ATTENTION")));
+  });
+}
+
+test("Production webhook with a Live key: a LIVE paid checkout is processed and grants Premium as before", async () => {
+  state.result = db({
+    "subscriptions:select": () => ok(null),
+    "subscriptions:upsert": () => ok({ id: 9 }),
+    "payment_history:upsert": () => ok(),
+  });
+  const res = await withEnv({ VERCEL_ENV: "production", STRIPE_SECRET_KEY: LIVE_KEY }, () =>
+    deliver("checkout.session.completed", session(), "evt_live_cs", true)
+  );
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body, { received: true });
+  const [sub, history] = writes(state);
+  assert.equal(step(sub, "upsert")[1].status, "premium");
+  assert.equal(step(history, "upsert")[1].transaction_reference, "in_TEST1");
+});
+
+test("Production webhook with a Live key: a LIVE renewal reaches the database function as before", async () => {
+  state.rpc = (fn) => (fn === "stripe_apply_renewal" ? { data: { outcome: "renewed" }, error: null } : { data: null, error: null });
+  const { value: res } = await quietWarn(() =>
+    withEnv({ VERCEL_ENV: "production", STRIPE_SECRET_KEY: LIVE_KEY }, () => deliver("invoice.payment_succeeded", invoice(), "evt_live_inv", true))
+  );
+  assert.equal(res.status, 200);
+  assert.ok(state.calls.some((c) => c.rpc === "stripe_apply_renewal"));
+});
+
+test("non-Production deployment with a Live key: a Sandbox event is ignored; with a Sandbox key it is processed", async () => {
+  state.result = db({});
+  const { value: ignored } = await quietWarn(() =>
+    withEnv({ VERCEL_ENV: "preview", STRIPE_SECRET_KEY: LIVE_KEY }, () => deliver("customer.subscription.deleted", stripeSubscription("canceled"), "evt_p1", false))
+  );
+  assert.equal(ignored.status, 200);
+  assert.deepEqual(ignored.body, { received: true, ignored: "mode_mismatch" });
+  assert.deepEqual(state.calls, []);
+
+  state.result = db({ "subscriptions:update": () => ok() });
+  const processed = await withEnv({ VERCEL_ENV: "preview", STRIPE_SECRET_KEY: TEST_KEY }, () =>
+    deliver("customer.subscription.deleted", stripeSubscription("canceled"), "evt_p2", false)
+  );
+  assert.equal(processed.status, 200);
+  assert.deepEqual(processed.body, { received: true });
+  assert.equal(writes(state).length, 1, "the cancellation was applied");
+});
+
+test("an event without livemode is not processed (500, redelivered)", async () => {
+  state.result = db({});
+  state.stripeEvent = { id: "evt_nomode", type: "checkout.session.completed", created: EVENT_CREATED, data: { object: session() } };
+  const { value: res } = await quietWarn(() =>
+    webhook({ text: async () => "{}", headers: { get: (h) => (h === "stripe-signature" ? "t=1,v1=test" : null) } })
+  );
+  assert.equal(res.status, 500);
+  assert.deepEqual(state.calls, []);
+});
+
+test("signature is verified BEFORE the mode check: a forged Sandbox event in Production gets 400, not 200", async () => {
+  state.verifySignature = (...args) => realWebhooks.constructEvent(...args);
+  const forged = JSON.stringify({ id: "evt_forged_sbx", object: "event", type: "checkout.session.completed", created: EVENT_CREATED, livemode: false, data: { object: session() } });
+  const { value: res } = await quietWarn(() =>
+    withEnv({ VERCEL_ENV: "production", STRIPE_SECRET_KEY: LIVE_KEY }, () => signedDelivery(forged, { secret: "whsec_not_the_real_secret" }))
+  );
+  assert.equal(res.status, 400);
+  assert.deepEqual(res.body, { error: "Invalid signature" });
+  assert.deepEqual(state.calls, []);
+});
+
+test("source: the checkout gate runs before the request body, sign-in and every call; the mode check after the signature", () => {
+  const checkoutSrc = readFileSync(new URL("../app/api/stripe/create-checkout-session/route.ts", import.meta.url), "utf8");
+  const gate = checkoutSrc.indexOf("checkoutBlockReason({");
+  assert.ok(gate > 0);
+  for (const later of ["await request.json()", "supabase.auth.getUser()", "await checkAccountSuspended(", "await checkRateLimit(", "await supabaseAdmin", "stripe.checkout.sessions.create("]) {
+    assert.ok(checkoutSrc.indexOf(later) > gate, `${later} must come after the gate`);
+  }
+  const webhookSrc = readFileSync(new URL("../app/api/stripe/webhook/route.ts", import.meta.url), "utf8");
+  const verify = webhookSrc.indexOf("stripe.webhooks.constructEvent(");
+  const mode = webhookSrc.indexOf("webhookModeDecision(event.livemode");
+  const firstHandler = webhookSrc.indexOf("switch (event.type)");
+  assert.ok(verify > 0 && mode > verify && firstHandler > mode, "signature -> mode check -> handlers");
 });
