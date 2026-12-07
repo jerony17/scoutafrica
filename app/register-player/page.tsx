@@ -3,6 +3,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { supabase } from "../lib/supabase";
+import FormField, { fieldLabelClass } from "../components/auth/FormField";
 
 export default function RegisterPlayer() {
   const router = useRouter();
@@ -181,62 +182,72 @@ export default function RegisterPlayer() {
 
   if (checkingAccess) {
     return (
-      <main className="min-h-screen flex items-center justify-center bg-gray-50">
+      <main className="min-h-screen flex items-center justify-center bg-gray-50 text-gray-900">
         Checking your account...
       </main>
     );
   }
 
   return (
-    <main className="min-h-screen flex flex-col items-center justify-center bg-gray-50">
-      <h1 className="text-4xl font-bold text-green-700 mb-8">Player Registration</h1>
+    <main className="min-h-screen flex flex-col items-center justify-center bg-gray-50 px-4 py-10 [color-scheme:light]">
+      <h1 className="text-4xl font-bold text-green-700 mb-8 text-center">Player Registration</h1>
 
       <form
         onSubmit={handleSubmit}
-        className="w-full max-w-xl bg-white p-8 rounded-2xl shadow-md"
+        className="w-full max-w-xl bg-white p-6 sm:p-8 rounded-2xl shadow-md text-gray-900"
       >
-        <input
+        <FormField
+          id="player-full-name"
+          label="Full Name"
           type="text"
-          placeholder="Full Name"
+          autoComplete="name"
+          placeholder="e.g. Amara Okafor"
           value={fullName}
           onChange={(e) => setFullName(e.target.value)}
-          className="w-full border p-3 rounded mb-4"
         />
 
-        <input
+        <FormField
+          id="player-age"
+          label="Age"
           type="number"
-          placeholder="Age"
+          inputMode="numeric"
+          placeholder="e.g. 19"
           value={age}
           onChange={(e) => setAge(e.target.value)}
-          className="w-full border p-3 rounded mb-4"
-        />
-        <input
-          type="text"
-          placeholder="Nationality"
-          value={nationality}
-          onChange={(e) => setNationality(e.target.value)}
-          className="w-full border p-3 rounded mb-4"
         />
 
-        <input
+        <FormField
+          id="player-nationality"
+          label="Nationality"
           type="text"
-          placeholder="Position"
+          placeholder="e.g. Ghanaian"
+          value={nationality}
+          onChange={(e) => setNationality(e.target.value)}
+        />
+
+        <FormField
+          id="player-position"
+          label="Position"
+          type="text"
+          placeholder="e.g. Striker"
           value={position}
           onChange={(e) => setPosition(e.target.value)}
-          className="w-full border p-3 rounded mb-4"
         />
-        <input
+
+        <FormField
+          id="player-current-club"
+          label="Current Club"
           type="text"
-          placeholder="Current Club"
+          placeholder="e.g. Accra Lions FC"
           value={currentClub}
           onChange={(e) => setCurrentClub(e.target.value)}
-          className="w-full border p-3 rounded mb-4"
         />
 
         <div className="mb-4">
-          <label className="block mb-2 font-semibold">Player Photo</label>
+          <label htmlFor="player-photo" className={fieldLabelClass}>Player Photo</label>
 
           <input
+            id="player-photo"
             type="file"
             accept="image/*"
             onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
@@ -244,7 +255,7 @@ export default function RegisterPlayer() {
                 setPhoto(e.target.files[0]);
               }
             }}
-            className="w-full border p-3 rounded"
+            className="block w-full rounded-lg border border-gray-500 bg-white p-3 text-base text-gray-900 file:mr-3 file:rounded-md file:border-0 file:bg-green-100 file:px-3 file:py-2 file:font-semibold file:text-green-800"
           />
         </div>
 
